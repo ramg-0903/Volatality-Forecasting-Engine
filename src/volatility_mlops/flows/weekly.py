@@ -271,7 +271,13 @@ def retrain_and_gate_step(guardrail_info: dict[str, Any]) -> dict[str, Any]:
     }
     pipeline = fit_challenger_pipeline(panel, feature_cols, challenger_cfg)
     challenger_version = register_pipeline(
-        pipeline, feature_cols, panel.head(5), model_name, params, stage="Staging"
+        pipeline,
+        feature_cols,
+        panel.head(5),
+        model_name,
+        params,
+        stage="Staging",
+        reference_features=panel,
     )
 
     # Smoke test the *registered Staging artifact* on the golden batch (round-trips too).

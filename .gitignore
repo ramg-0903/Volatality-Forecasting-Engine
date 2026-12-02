@@ -40,6 +40,9 @@ coverage.xml
 # MLflow local runs and artifacts (the tracking server owns these in Docker)
 mlruns/
 mlartifacts/
+
+# Generated monitoring artifacts (drift HTML reports; paths recorded in drift_reports)
+artifacts/
 mlflow.db
 
 # Prefect

@@ -2,7 +2,7 @@ COMPOSE := docker compose
 PYTHON   := python3
 
 .DEFAULT_GOAL := help
-.PHONY: help env install lock up down logs ps restart test lint fmt typecheck migrate seed ingest ingest-macro backfill quality features data-dictionary baselines challenger register serve flow-daily flow-weekly notebook db-shell mlflow-open clean
+.PHONY: help env install lock up down logs ps restart test lint fmt typecheck migrate seed ingest ingest-macro backfill quality features data-dictionary baselines challenger register serve flow-daily flow-weekly drift notebook db-shell mlflow-open clean
 
 help:  ## Show available targets
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -116,6 +116,12 @@ flow-daily: .env  ## Run the daily inference flow once (ingest->quality->feature
 
 flow-weekly: .env  ## Run the weekly retrain flow once (rebuild->guardrails->train->gate->promote/reject)
 	$(PYTHON) -m volatility_mlops.flows.weekly $(if $(DATE),--date $(DATE),)
+
+# -----------------------------------------------------------------------------
+# Monitoring
+# -----------------------------------------------------------------------------
+drift: .env  ## Generate a drift report vs the frozen reference window, e.g. make drift DATE=2026-09-09
+	$(PYTHON) -m volatility_mlops.monitoring.drift $(if $(DATE),--date $(DATE),)
 
 # -----------------------------------------------------------------------------
 # Notebooks

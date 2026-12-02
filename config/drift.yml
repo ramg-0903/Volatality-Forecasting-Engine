@@ -1,0 +1,22 @@
+# Drift-monitoring config (build-plan section 10.2 / 10.4).
+#
+# Drift is measured as Population Stability Index (PSI) between the model's FROZEN
+# training reference window and a trailing current window. PSI rule of thumb:
+#   < 0.10  no meaningful shift
+#   0.10 - 0.25  moderate shift (warning)
+#   > 0.25  large shift (alert)
+#
+# These bands are deliberate starting points; the README notes they must be
+# recalibrated against real history (section 10.4). Sustained-days alerting lives in
+# Day 24, not here -- this config only drives the per-run verdict.
+
+current_window_days: 21        # trailing trading days compared against the reference
+min_observations: 30           # a current window thinner than this is reported, not scored
+
+psi_warning: 0.10              # per-feature PSI: warning band
+psi_alert: 0.25                # per-feature PSI: alert band
+
+share_drifting_warning: 0.25   # fraction of features at/over psi_warning -> broad-drift warning
+share_drifting_alert: 0.50     # fraction of features at/over psi_warning -> broad-drift alert
+
+psi_bins: 10                   # reference quantile bins (deciles) for the PSI histogram

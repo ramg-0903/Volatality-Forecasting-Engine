@@ -34,6 +34,7 @@ from volatility_mlops.models.baselines import TARGET
 from volatility_mlops.models.evaluate import load_labeled_panel
 from volatility_mlops.models.pipeline import build_pipeline
 from volatility_mlops.models.tracking import configure_mlflow, git_sha
+from volatility_mlops.monitoring.reference import log_reference_artifact
 
 # repo_root/src/volatility_mlops/models/registry.py -> parents[3] == repo root
 MODEL_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "model.yml"
@@ -102,6 +103,7 @@ def register_pipeline(
     model_name: str,
     params: dict[str, Any],
     stage: str = "Production",
+    reference_features: pd.DataFrame | None = None,
 ) -> int:
     """Log a fitted pipeline as a pyfunc model, register it, and move it to ``stage``.
 
@@ -114,6 +116,9 @@ def register_pipeline(
         stage: Registry stage to transition the new version into. Defaults to
             ``"Production"`` (the manual Day-15 path); the weekly retrain flow passes
             ``"Staging"`` so the promotion gate decides whether it reaches Production.
+        reference_features: The model's training feature rows, snapshotted as the frozen
+            drift reference window (build-plan section 10.2) and attached to this run.
+            When omitted, no reference is logged (the drift monitor backfills on first use).
 
     Returns:
         The registered version number now in ``stage``.
@@ -128,6 +133,9 @@ def register_pipeline(
         mlflow.set_tag("git_sha", git_sha())
         mlflow.log_params(params)
         mlflow.log_dict({"features": feature_cols}, "feature_list.json")
+        if reference_features is not None:
+            # Frozen drift reference: the distribution the model trained on.
+            log_reference_artifact(reference_features[["trade_date", *feature_cols]])
         mlflow.pyfunc.log_model(
             artifact_path="model",
             python_model=VolatilityModel(pipeline, feature_cols),
@@ -161,7 +169,9 @@ def register_production_model(engine: Engine | None = None, model_name: str | No
         "feature_version": load_feature_contract().version,
         "n_train_rows": len(panel),
     }
-    return register_pipeline(pipeline, feature_cols, panel.head(5), name, params)
+    return register_pipeline(
+        pipeline, feature_cols, panel.head(5), name, params, reference_features=panel
+    )
 
 
 def load_production_model(model_name: str | None = None) -> PyFuncModel:
