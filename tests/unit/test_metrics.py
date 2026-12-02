@@ -10,6 +10,7 @@ from volatility_mlops.metrics.metrics import (
     mae,
     mincer_zarnowitz,
     qlike,
+    qlike_terms,
     rmse,
 )
 
@@ -57,3 +58,19 @@ def test_non_finite_and_nonpositive_pairs_are_dropped():
     y_pred = [0.25, 0.25, np.inf, 0.1]
     # Only the first pair survives the finite/positive filter.
     assert compute_metrics(y_true, y_pred).n == 1
+
+
+def test_qlike_terms_are_per_row_and_aligned():
+    # Row 0: ratio 4 -> 3 - ln 4. Row 1: perfect -> 0. Row 2: invalid (zero) -> nan.
+    terms = qlike_terms([0.2, 0.3, 0.0], [0.1, 0.3, 0.2])
+    assert terms.shape == (3,)
+    assert np.isclose(terms[0], 3.0 - np.log(4.0))
+    assert np.isclose(terms[1], 0.0)
+    assert np.isnan(terms[2])
+
+
+def test_qlike_is_the_mean_of_the_valid_terms():
+    y_true = [0.2, 0.3, 0.25, np.nan]
+    y_pred = [0.1, 0.35, 0.25, 0.2]
+    terms = qlike_terms(y_true, y_pred)
+    assert np.isclose(qlike(y_true, y_pred), np.nanmean(terms))

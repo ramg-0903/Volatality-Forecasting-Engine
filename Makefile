@@ -2,7 +2,7 @@ COMPOSE := docker compose
 PYTHON   := python3
 
 .DEFAULT_GOAL := help
-.PHONY: help env install lock up down logs ps restart test lint fmt typecheck migrate seed ingest ingest-macro backfill quality features data-dictionary baselines challenger register serve flow-daily flow-weekly drift notebook db-shell mlflow-open clean
+.PHONY: help env install lock up down logs ps restart test lint fmt typecheck migrate seed ingest ingest-macro backfill quality features data-dictionary baselines challenger register serve flow-daily flow-weekly drift backfill-predictions resolve performance notebook db-shell mlflow-open clean
 
 help:  ## Show available targets
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -122,6 +122,15 @@ flow-weekly: .env  ## Run the weekly retrain flow once (rebuild->guardrails->tra
 # -----------------------------------------------------------------------------
 drift: .env  ## Generate a drift report vs the frozen reference window, e.g. make drift DATE=2026-09-09
 	$(PYTHON) -m volatility_mlops.monitoring.drift $(if $(DATE),--date $(DATE),)
+
+backfill-predictions: .env  ## Demo only: forecast past labelled dates (source=backfill), e.g. make backfill-predictions DAYS=120
+	$(PYTHON) -m volatility_mlops.monitoring.backfill $(if $(DAYS),--days $(DAYS),)
+
+resolve: .env  ## Score matured predictions against realized vol -> prediction_outcomes, e.g. make resolve DATE=2026-09-09
+	$(PYTHON) -m volatility_mlops.monitoring.resolve $(if $(DATE),--date $(DATE),)
+
+performance: .env  ## Recompute the rolling 63-day error series from resolved outcomes -> performance_metrics
+	$(PYTHON) -m volatility_mlops.monitoring.performance
 
 # -----------------------------------------------------------------------------
 # Notebooks

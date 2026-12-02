@@ -53,11 +53,27 @@ def rmse(y_true: _ArrayLike, y_pred: _ArrayLike) -> float:
     return float(np.sqrt(np.mean((t - p) ** 2)))
 
 
+def qlike_terms(y_true: _ArrayLike, y_pred: _ArrayLike) -> np.ndarray:
+    """Per-observation QLIKE loss on variances, aligned with the inputs.
+
+    ``v_true/v_pred - ln(v_true/v_pred) - 1`` for each pair, where ``v`` is the square
+    of the annualized vol level. Pairs with a non-finite or non-positive value are
+    ``nan`` (not dropped), so the result lines up row-for-row with the inputs -- used
+    for the per-prediction ``qlike`` column in ``prediction_outcomes``.
+    """
+    t = np.asarray(y_true, dtype=float)
+    p = np.asarray(y_pred, dtype=float)
+    out = np.full(t.shape, np.nan)
+    mask = np.isfinite(t) & np.isfinite(p) & (t > 0) & (p > 0)
+    ratio = np.square(t[mask]) / np.square(p[mask])
+    out[mask] = ratio - np.log(ratio) - 1.0
+    return out
+
+
 def qlike(y_true: _ArrayLike, y_pred: _ArrayLike) -> float:
     """QLIKE loss on variances (0 is perfect; lower is better)."""
-    t, p = _clean_pair(y_true, y_pred)
-    ratio = np.square(t) / np.square(p)
-    return float(np.mean(ratio - np.log(ratio) - 1.0))
+    terms = qlike_terms(y_true, y_pred)
+    return float(np.mean(terms[np.isfinite(terms)]))
 
 
 def mincer_zarnowitz(y_true: _ArrayLike, y_pred: _ArrayLike) -> tuple[float, float]:

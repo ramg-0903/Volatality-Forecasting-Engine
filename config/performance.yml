@@ -1,0 +1,17 @@
+# Delayed-label performance monitoring (build-plan section 10.3 / Day 23).
+#
+# A prediction made on date t is about the volatility over t+1..t+21, so it can only be
+# scored ("resolved") 21 trading days later. Rolling error is computed from resolved
+# outcomes only and therefore always runs ~21 trading days behind reality -- drift is
+# the leading indicator, this is the lagging confirmation.
+#
+# Alert thresholds against the validation baseline (20% / 40% worse, sustained) are
+# Day 24, not here.
+
+rolling_window_days: 63   # prediction dates (trading days) pooled into each rolling point (~3 months)
+min_outcomes: 300         # a window with fewer resolved predictions than this is not reported
+
+# Backfill (demo only): how many past labelled trading days to generate predictions for,
+# so the resolve loop has something to score on frozen data. These dates overlap the
+# model's training window -- their errors demonstrate the mechanism, not live accuracy.
+backfill_days: 250

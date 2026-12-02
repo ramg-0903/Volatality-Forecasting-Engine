@@ -4,6 +4,7 @@ Chains the daily inference path into one scheduled pipeline::
 
     ingest prices -> ingest macro -> quality gate -> rebuild features
         -> load Production model -> write predictions
+        -> resolve matured predictions -> recompute rolling performance metrics
 
 Policies (section 9.1):
 
@@ -14,8 +15,9 @@ Policies (section 9.1):
   appends. The ingestion window overlaps the previous few business days to pick up
   late provider corrections.
 
-The resolve-matured-labels, rolling-metrics, drift, and alert steps (the rest of
-section 9.1) are the monitoring days' work (22-24) and are intentionally not here yet.
+The resolve and rolling-metrics steps (Day 23) close the delayed-label loop: each run
+scores the predictions made ~21 trading days earlier. Drift and alert wiring (the rest of
+section 9.1) is Day 24.
 
 ``write_predictions`` carries strict validation: it refuses to write without a model
 version stamp, rejects any non-finite or non-positive forecast, and checks the
@@ -51,6 +53,8 @@ from volatility_mlops.ingestion.ohlcv import ingest_ohlcv
 from volatility_mlops.ingestion.providers import YFinanceProvider
 from volatility_mlops.ingestion.universe import load_universe, seed_dim_ticker
 from volatility_mlops.models.registry import get_production_info, load_production_model
+from volatility_mlops.monitoring.performance import update_performance_metrics
+from volatility_mlops.monitoring.resolve import resolve_outcomes
 from volatility_mlops.quality.runner import run_quality_checks
 
 # repo_root/src/volatility_mlops/flows/daily.py -> parents[3] == repo root
@@ -93,17 +97,90 @@ _UPSERT_PREDICTIONS = text(
     """
     INSERT INTO predictions
         (ticker, as_of_date, horizon_days, predicted_vol,
-         model_name, model_version, model_stage, resolves_on)
+         model_name, model_version, model_stage, resolves_on, source)
     VALUES
-        (:ticker, :as_of, :horizon, :vol, :name, :version, :stage, :resolves)
+        (:ticker, :as_of, :horizon, :vol, :name, :version, :stage, :resolves, :source)
     ON CONFLICT (ticker, as_of_date, model_version) DO UPDATE SET
         predicted_vol = EXCLUDED.predicted_vol,
         model_stage   = EXCLUDED.model_stage,
         resolves_on   = EXCLUDED.resolves_on,
         horizon_days  = EXCLUDED.horizon_days,
+        source        = EXCLUDED.source,
         created_at    = now()
     """
 )
+
+PREDICTION_SOURCES = ("live", "backfill")
+
+
+def _require_stamp(info: dict[str, Any]) -> None:
+    """Refuse to write a prediction that cannot be traced to a registry version."""
+    if not info.get("name") or not info.get("version"):
+        raise ValueError("Refusing to write predictions without a model name/version stamp.")
+
+
+def upsert_prediction_frame(
+    engine: Engine,
+    frame: pd.DataFrame,
+    info: dict[str, Any],
+    horizon_days: int,
+    source: str = "live",
+) -> int:
+    """Validate a batch of forecasts and upsert it into ``predictions``.
+
+    The single write path for forecasts, shared by the daily flow (``source="live"``)
+    and the monitoring backfill (``source="backfill"``), so both pass the same checks.
+
+    Args:
+        engine: Application-database engine.
+        frame: Columns ``ticker``, ``trade_date`` (the as-of date), and ``predicted_vol``
+            (annualized vol level).
+        info: Registry metadata; must contain non-empty ``name`` and ``version``.
+        horizon_days: Forecast horizon in business days (sets ``resolves_on``).
+        source: ``"live"`` or ``"backfill"``.
+
+    Returns:
+        The number of rows upserted.
+
+    Raises:
+        ValueError: On a missing stamp, an unknown source, a non-finite or non-positive
+            forecast, a duplicate key, or a maturity date not after the as-of date.
+    """
+    _require_stamp(info)
+    if source not in PREDICTION_SOURCES:
+        raise ValueError(f"unknown prediction source {source!r}; expected {PREDICTION_SOURCES}")
+    if frame.empty:
+        return 0
+
+    preds = frame["predicted_vol"].to_numpy(dtype=float)
+    good = np.isfinite(preds) & (preds > 0.0)
+    if not good.all():
+        bad = frame.loc[~good, "ticker"].tolist()
+        raise ValueError(f"model produced non-finite or non-positive volatility for: {bad}")
+
+    df = frame.assign(resolves_on=[_busday_offset(d, horizon_days) for d in frame["trade_date"]])
+    if df.duplicated(subset=["ticker", "trade_date"]).any():
+        raise ValueError("duplicate (ticker, as_of_date) in the prediction batch")
+    if not (df["resolves_on"] > df["trade_date"]).all():
+        raise ValueError("resolves_on must be strictly after the prediction date")
+
+    records = [
+        {
+            "ticker": r["ticker"],
+            "as_of": r["trade_date"],
+            "horizon": horizon_days,
+            "vol": float(r["predicted_vol"]),
+            "name": info["name"],
+            "version": str(info["version"]),
+            "stage": info.get("stage"),
+            "resolves": r["resolves_on"],
+            "source": source,
+        }
+        for r in df[["ticker", "trade_date", "predicted_vol", "resolves_on"]].to_dict("records")
+    ]
+    with engine.begin() as conn:
+        conn.execute(_UPSERT_PREDICTIONS, records)
+    return len(records)
 
 
 def write_predictions(
@@ -132,9 +209,7 @@ def write_predictions(
     Raises:
         ValueError: On a missing stamp, a corrupt forecast, or a malformed batch.
     """
-    name, version, stage = info.get("name"), info.get("version"), info.get("stage")
-    if not name or not version:
-        raise ValueError("Refusing to write predictions without a model name/version stamp.")
+    _require_stamp(info)
     horizon = (
         horizon_days if horizon_days is not None else load_flows_config().prediction_horizon_days
     )
@@ -156,36 +231,8 @@ def write_predictions(
     # --- strict validation: a corrupt forecast must never reach the table ---
     if preds.shape[0] != len(df):
         raise ValueError(f"forecast count {preds.shape[0]} != {len(df)} feature rows")
-    good = np.isfinite(preds) & (preds > 0.0)
-    if not good.all():
-        bad = df.loc[~good, "ticker"].tolist()
-        raise ValueError(f"model produced non-finite or non-positive volatility for: {bad}")
-
-    df = df.assign(
-        predicted_vol=preds,
-        resolves_on=[_busday_offset(d, horizon) for d in df["trade_date"]],
-    )
-    if df.duplicated(subset=["ticker", "trade_date"]).any():
-        raise ValueError("duplicate (ticker, as_of_date) in the prediction batch")
-    if not (df["resolves_on"] > df["trade_date"]).all():
-        raise ValueError("resolves_on must be strictly after the prediction date")
-
-    records = [
-        {
-            "ticker": r["ticker"],
-            "as_of": r["trade_date"],
-            "horizon": horizon,
-            "vol": float(r["predicted_vol"]),
-            "name": name,
-            "version": str(version),
-            "stage": stage,
-            "resolves": r["resolves_on"],
-        }
-        for r in df[["ticker", "trade_date", "predicted_vol", "resolves_on"]].to_dict("records")
-    ]
-    with engine.begin() as conn:
-        conn.execute(_UPSERT_PREDICTIONS, records)
-    return len(records)
+    frame = df[["ticker", "trade_date"]].assign(predicted_vol=preds)
+    return upsert_prediction_frame(engine, frame, info, horizon, source="live")
 
 
 # --------------------------------------------------------------------------------------
@@ -229,9 +276,21 @@ def write_predictions_step(as_of_date: date | None) -> int:
     return write_predictions(get_engine(), model, info, as_of_date)
 
 
+@task
+def resolve_step(as_of_date: date) -> int:
+    """Score every prediction whose 21-day outcome has now been observed."""
+    return resolve_outcomes(get_engine(), as_of_date)
+
+
+@task
+def performance_step() -> int:
+    """Recompute the rolling error series from resolved outcomes."""
+    return int(update_performance_metrics(get_engine())["rows_written"])
+
+
 @flow(name="daily-inference")
 def daily_inference(as_of_date: date | None = None, lookback_days: int | None = None) -> int:
-    """Run the daily inference path end to end; returns the number of predictions written."""
+    """Run the daily path end to end; returns the number of predictions written."""
     config = load_flows_config()
     lookback = lookback_days if lookback_days is not None else config.ingest_lookback_days
     end = as_of_date or date.today()
@@ -241,7 +300,11 @@ def daily_inference(as_of_date: date | None = None, lookback_days: int | None = 
     ingest_macro_series(start, end)
     quality_gate(start, end, end)  # raises -> halts before features/predictions
     rebuild_features()
-    return write_predictions_step(as_of_date)
+    n_predictions = write_predictions_step(as_of_date)
+    # The lagging half of monitoring: score predictions made ~21 trading days ago.
+    resolve_step(end)
+    performance_step()
+    return n_predictions
 
 
 def serve() -> None:  # pragma: no cover - needs a running Prefect worker (Day 26)
