@@ -13,6 +13,7 @@ Run as a module to (re)register and promote the production model::
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -31,15 +32,17 @@ from sqlalchemy.engine import Engine
 
 from volatility_mlops.db.engine import get_engine
 from volatility_mlops.features.contract import load_feature_contract
+from volatility_mlops.metrics.metrics import Metrics
 from volatility_mlops.models.baselines import TARGET
-from volatility_mlops.models.evaluate import load_labeled_panel
-from volatility_mlops.models.pipeline import build_pipeline
-from volatility_mlops.models.tracking import configure_mlflow, git_sha
+from volatility_mlops.models.evaluate import evaluate_model, load_labeled_panel
+from volatility_mlops.models.pipeline import build_pipeline, make_challenger
+from volatility_mlops.models.tracking import configure_mlflow, git_sha, mean_metrics
 from volatility_mlops.monitoring.reference import (
     build_drift_baseline,
     log_calibration,
     log_reference_sample,
 )
+from volatility_mlops.validation.splitter import load_validation_config, walk_forward_folds
 
 # repo_root/src/volatility_mlops/models/registry.py -> parents[3] == repo root
 MODEL_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "model.yml"
@@ -113,6 +116,7 @@ def register_pipeline(
     params: dict[str, Any],
     stage: str = "Production",
     reference_features: pd.DataFrame | None = None,
+    validation_metrics: Sequence[Metrics] | None = None,
 ) -> int:
     """Log a fitted pipeline as a pyfunc model, register it, and move it to ``stage``.
 
@@ -132,6 +136,12 @@ def register_pipeline(
             :func:`model_train_end`). When omitted, none of this is recorded: the
             drift monitor refuses such a version (``load_drift_baseline`` raises) and live
             predictions are refused because there is no ``train_end``.
+        validation_metrics: Per-fold walk-forward metrics of this configuration (the
+            folds that justified registering it). Their means are logged on the run as
+            ``validation_<metric>`` and the mean MAE is stamped on the version as the
+            ``validation_mae`` tag: the yardstick the accuracy alerts compare the
+            version's live rolling MAE against. When omitted, accuracy alerts report "no
+            validation baseline" for this version.
 
     Returns:
         The registered version number now in ``stage``.
@@ -155,6 +165,10 @@ def register_pipeline(
             )
             log_reference_sample(reference)
             log_calibration(calibration)
+        if validation_metrics:
+            means = mean_metrics(validation_metrics)
+            mlflow.log_metrics({f"validation_{k}": v for k, v in means.items()})
+            mlflow.log_param("validation_folds", len(validation_metrics))
         mlflow.pyfunc.log_model(
             artifact_path="model",
             python_model=model,
@@ -172,6 +186,9 @@ def register_pipeline(
     if reference_features is not None:
         train_end = pd.Timestamp(reference_features["trade_date"].max()).date()
         client.set_model_version_tag(model_name, version, TRAIN_END_TAG, train_end.isoformat())
+    if validation_metrics:
+        mae = mean_metrics(validation_metrics)["mae"]
+        client.set_model_version_tag(model_name, version, VALIDATION_MAE_TAG, repr(mae))
     # Archive existing versions only when taking over Production; a new Staging
     # candidate must not disturb the live Production model.
     client.transition_model_version_stage(
@@ -204,19 +221,31 @@ def model_validation_mae(info: dict[str, Any]) -> float | None:
 
 
 def register_production_model(engine: Engine | None = None, model_name: str | None = None) -> int:
-    """Train the production challenger and register+promote it to Production."""
+    """Validate, fit, register and promote the configured challenger to Production.
+
+    The walk-forward folds of ``best_params`` give the version its validation baseline;
+    the model itself is then fitted on all labelled data.
+    """
     engine = engine or get_engine()
     config = load_model_config()
     name = model_name or config.registered_model_name
 
     pipeline, feature_cols, panel = train_production_model(engine)
+    folds = walk_forward_folds(panel["trade_date"].to_numpy(), load_validation_config())
+    validation = evaluate_model(panel, folds, make_challenger(feature_cols, config.best_params))
     params = {
         **config.best_params,
         "feature_version": load_feature_contract().version,
         "n_train_rows": len(panel),
     }
     return register_pipeline(
-        pipeline, feature_cols, panel.head(5), name, params, reference_features=panel
+        pipeline,
+        feature_cols,
+        panel.head(5),
+        name,
+        params,
+        reference_features=panel,
+        validation_metrics=validation,
     )
 
 

@@ -6,7 +6,7 @@ the ``alerts`` table afterwards.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 from sqlalchemy import text
@@ -24,14 +24,21 @@ pytestmark = pytest.mark.integration
 DAY = date(2001, 1, 2)  # far outside the data: no real alert lives here
 
 
+DAY_BEFORE = DAY - timedelta(days=1)
+
+
+def _clean(eng) -> None:
+    with eng.begin() as conn:
+        conn.execute(text("DELETE FROM alerts WHERE alert_date <= :d"), {"d": DAY})
+        conn.execute(text("DELETE FROM drift_reports WHERE report_date <= :d"), {"d": DAY})
+
+
 @pytest.fixture()
 def engine():
     eng = get_engine()
-    with eng.begin() as conn:
-        conn.execute(text("DELETE FROM alerts WHERE alert_date = :d"), {"d": DAY})
+    _clean(eng)
     yield eng
-    with eng.begin() as conn:
-        conn.execute(text("DELETE FROM alerts WHERE alert_date = :d"), {"d": DAY})
+    _clean(eng)
 
 
 def _rows(engine):
@@ -98,3 +105,25 @@ def test_evaluate_twice_leaves_table_unchanged(engine) -> None:
     evaluate_alerts(engine, DAY)
     assert _rows(engine) == first
     assert summary["accuracy_status"]
+
+
+def test_drift_judged_only_on_the_dates_own_report(engine) -> None:
+    """A halted run has no report today: yesterday's drift is not re-filed under today."""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO drift_reports (report_date, current_end, drift_stats, "
+                "overall_verdict) VALUES (:d, :d, CAST(:s AS jsonb), 'alert')"
+            ),
+            {"d": DAY_BEFORE, "s": '{"assessed_verdict": "alert"}'},
+        )
+    evaluate_alerts(engine, DAY)
+    assert [r.signal for r in _rows(engine)] == []
+    evaluate_alerts(engine, DAY_BEFORE)
+    with engine.connect() as conn:
+        signals = (
+            conn.execute(text("SELECT signal FROM alerts WHERE alert_date = :d"), {"d": DAY_BEFORE})
+            .scalars()
+            .all()
+        )
+    assert signals == ["drift"]

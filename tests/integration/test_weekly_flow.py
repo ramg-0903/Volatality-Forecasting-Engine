@@ -19,6 +19,7 @@ from sqlalchemy import text
 
 from volatility_mlops.db.engine import get_engine
 from volatility_mlops.flows import weekly
+from volatility_mlops.metrics.metrics import Metrics
 from volatility_mlops.models.promotion import PromotionDecision
 from volatility_mlops.models.registry import get_production_info
 
@@ -64,13 +65,24 @@ def _latest_reason(engine) -> str:
         ).scalar_one()
 
 
+CHALLENGER_FOLDS = [Metrics(0.07, 0.09, 0.4, 1.0, 0.3, 100)]
+
+
 def _stub_heavy_steps(monkeypatch, decision: PromotionDecision):
     """Replace the slow/stateful steps; keep guardrails + promotion_log writes real."""
     monkeypatch.setattr(weekly, "build_features", lambda engine: 0)  # no rebuild
     monkeypatch.setattr(weekly, "search_challenger", lambda: (dict(_FIXED_CFG), 0.1))
-    monkeypatch.setattr(weekly, "evaluate_champion_challenger", lambda *a, **k: ([], []))
+    monkeypatch.setattr(
+        weekly, "evaluate_champion_challenger", lambda *a, **k: ([], CHALLENGER_FOLDS)
+    )
     monkeypatch.setattr(weekly, "fit_challenger_pipeline", lambda *a, **k: object())
-    monkeypatch.setattr(weekly, "register_pipeline", lambda *a, **k: 99999)  # fake Staging ver
+
+    def _fake_register(*a, **k):
+        # The candidate is registered with the folds that validated IT (its baseline).
+        assert k["validation_metrics"] is CHALLENGER_FOLDS
+        return 99999  # fake Staging version
+
+    monkeypatch.setattr(weekly, "register_pipeline", _fake_register)
     monkeypatch.setattr(weekly, "_smoke_test_staging", lambda name: True)
 
     calls: list[tuple] = []
@@ -141,3 +153,12 @@ def test_row_count_guardrail_aborts_before_training(engine, monkeypatch, _requir
         weekly.weekly_retrain()
     assert _promotion_rows(engine, "rejected") == before_rej  # nothing logged on abort
     assert _promotion_rows(engine, "promoted") == before_prom
+    # ...but the abort is an alert (the failure hook), naming the reason.
+    with engine.connect() as conn:
+        message = conn.execute(
+            text(
+                "SELECT message FROM alerts WHERE signal = 'flow_failure' "
+                "AND subject = 'weekly-retrain' AND alert_date = CURRENT_DATE"
+            )
+        ).scalar_one()
+    assert "aborting retrain" in message

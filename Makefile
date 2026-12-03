@@ -2,7 +2,7 @@ COMPOSE := docker compose
 PYTHON   := python3
 
 .DEFAULT_GOAL := help
-.PHONY: help env install lock up down logs ps restart test lint fmt typecheck migrate seed ingest ingest-macro backfill quality features data-dictionary baselines challenger register serve flow-daily flow-weekly drift backfill-predictions resolve performance alerts notebook db-shell mlflow-open clean
+.PHONY: help env install lock up down logs ps restart test lint fmt typecheck migrate seed ingest ingest-macro backfill quality features data-dictionary baselines challenger register serve flow-daily flow-weekly drift backfill-predictions resolve performance alerts monitor notebook db-shell mlflow-open clean
 
 help:  ## Show available targets
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -134,6 +134,9 @@ performance: .env  ## Recompute the rolling 63-day error series from resolved ou
 
 alerts: .env  ## Evaluate the alert rules for one date -> alerts, e.g. make alerts DATE=2026-09-09
 	$(PYTHON) -m volatility_mlops.monitoring.alerts $(if $(DATE),--date $(DATE),)
+
+monitor: .env  ## Run the monitoring flow (drift -> resolve -> metrics -> alerts), e.g. make monitor DATE=2026-09-09
+	$(PYTHON) -m volatility_mlops.flows.monitoring $(if $(DATE),--date $(DATE),)
 
 
 # -----------------------------------------------------------------------------

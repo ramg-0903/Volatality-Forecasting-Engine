@@ -26,8 +26,10 @@ Policies:
   both re-fit walk-forward on the current panel -- never the already-fitted Production
   artifact, which cannot be scored walk-forward without leakage.
 
-The monitoring steps (resolve matured labels, rolling metrics, drift, alerting) are
-Days 22-24 and are intentionally not here yet; ``_notify`` is a seam for Day 24.
+Monitoring runs in the daily flow, not here. A failed run -- including a guardrail abort
+-- writes a ``flow_failure`` alert through the failure hook; the decision itself is
+recorded in ``promotion_log``. Retraining is never triggered by an alert: the operator
+runs this flow (or its schedule does).
 
 Run once::
 
@@ -52,6 +54,7 @@ from volatility_mlops.db.engine import get_engine
 from volatility_mlops.features.build import build_features
 from volatility_mlops.features.contract import load_feature_contract
 from volatility_mlops.flows.daily import load_flows_config
+from volatility_mlops.flows.monitoring import record_failure_hook
 from volatility_mlops.metrics.metrics import Metrics
 from volatility_mlops.models.baselines import TARGET
 from volatility_mlops.models.challenger import search_challenger
@@ -278,6 +281,7 @@ def retrain_and_gate_step(guardrail_info: dict[str, Any]) -> dict[str, Any]:
         params,
         stage="Staging",
         reference_features=panel,
+        validation_metrics=chall_metrics,
     )
 
     # Smoke test the *registered Staging artifact* on the golden batch (round-trips too).
@@ -332,12 +336,12 @@ def _production_version(model_name: str) -> str | None:
 
 
 def _notify(decision: PromotionDecision, challenger_version: int) -> None:  # pragma: no cover
-    """Seam for Day-24 alerting; for now, a single structured log line."""
+    """One structured log line; the auditable record is the ``promotion_log`` row."""
     verb = "promoted" if decision.promote else "rejected"
     print(f"weekly-retrain: challenger v{challenger_version} {verb} -- {decision.reason}")
 
 
-@flow(name="weekly-retrain")
+@flow(name="weekly-retrain", on_failure=[record_failure_hook])
 def weekly_retrain(as_of_date: date | None = None) -> dict[str, Any]:  # noqa: ARG001
     """Run the weekly retrain + promotion gate end to end; returns the decision summary."""
     rebuild_features_step()

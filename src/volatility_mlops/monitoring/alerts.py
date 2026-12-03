@@ -116,7 +116,7 @@ def drift_alerts(reports: pd.DataFrame, subject: str, config: AlertConfig) -> li
     Args:
         reports: Drift reports with ``report_date``, ``overall_verdict``,
             ``assessed_verdict`` (``None`` when nothing was assessed) and ``current_end``,
-            for report dates up to and including the as-of date. The latest row is today.
+            for report dates up to and including the as-of date. The latest row is today's report.
         subject: What the alert is about (the Production model version).
         config: Alert thresholds.
 
@@ -347,6 +347,11 @@ def record_flow_failure(engine: Engine, flow_name: str, run_date: date, message:
 
 
 def _drift_reports(engine: Engine, as_of: date, n: int) -> pd.DataFrame:
+    """The last ``n`` drift reports up to ``as_of`` -- or none, if ``as_of`` has no report.
+
+    Drift is judged only on the date's own report: when the drift step did not run (the
+    flow halted earlier), yesterday's verdict must not be re-filed under today's date.
+    """
     df = pd.read_sql(
         text(
             """
@@ -361,7 +366,7 @@ def _drift_reports(engine: Engine, as_of: date, n: int) -> pd.DataFrame:
     )
     for col in ("report_date", "current_end"):
         df[col] = pd.to_datetime(df[col]).dt.date
-    return df
+    return df if (df["report_date"] == as_of).any() else df.iloc[0:0]
 
 
 def _live_series(engine: Engine, info: dict[str, Any], as_of: date) -> pd.DataFrame:

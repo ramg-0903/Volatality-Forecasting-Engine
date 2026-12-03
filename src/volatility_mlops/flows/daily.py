@@ -4,7 +4,8 @@ Chains the daily inference path into one scheduled pipeline::
 
     ingest prices -> ingest macro -> quality gate -> rebuild features
         -> load Production model -> write predictions
-        -> resolve matured predictions -> recompute rolling performance metrics
+        -> monitoring (flows/monitoring.py): drift report -> resolve matured predictions
+           -> rolling performance metrics -> alert rules
 
 Policies (section 9.1):
 
@@ -15,9 +16,11 @@ Policies (section 9.1):
   appends. The ingestion window overlaps the previous few trading days to pick up
   late provider corrections.
 
-The resolve and rolling-metrics steps (Day 23) close the delayed-label loop: each run
-scores the predictions made ~21 trading days earlier. Drift and alert wiring (the rest of
-section 9.1) is Day 24.
+The monitoring subflow (Day 24) closes the loop: drift is the leading signal, scoring the
+predictions made ~21 trading days earlier is the lagging one, and the alert rules judge
+both. If any step fails -- the quality gate included -- the failure hook writes a
+``flow_failure`` alert (plus, best effort, that date's other alerts, e.g. the failed
+data-quality check). Alerts never retrain anything.
 
 Every forecast goes through ``upsert_prediction_frame``, whose checks are listed there.
 A ``live`` forecast must be genuinely live: out of sample for the model AND made before
@@ -50,6 +53,7 @@ from volatility_mlops.db.engine import get_engine
 from volatility_mlops.features.build import build_features
 from volatility_mlops.features.contract import load_feature_contract
 from volatility_mlops.features.target import HORIZON, TARGET_COLUMN
+from volatility_mlops.flows.monitoring import daily_monitoring, record_failure_hook
 from volatility_mlops.ingestion.macro import FredCsvProvider, ingest_macro, load_macro_series
 from volatility_mlops.ingestion.ohlcv import ingest_ohlcv
 from volatility_mlops.ingestion.providers import YFinanceProvider
@@ -60,8 +64,6 @@ from volatility_mlops.models.registry import (
     load_production_model,
     model_train_end,
 )
-from volatility_mlops.monitoring.performance import update_performance_metrics
-from volatility_mlops.monitoring.resolve import resolve_outcomes
 from volatility_mlops.quality.runner import run_quality_checks
 from volatility_mlops.trading_calendar import add_trading_days, is_trading_day
 
@@ -406,19 +408,7 @@ def write_predictions_step(as_of_date: date | None) -> int:
     return write_predictions(get_engine(), model, info, as_of_date)
 
 
-@task
-def resolve_step(as_of_date: date) -> int:
-    """Score every prediction whose 21-day outcome has now been observed."""
-    return resolve_outcomes(get_engine(), as_of_date)
-
-
-@task
-def performance_step() -> int:
-    """Recompute the rolling error series from resolved outcomes."""
-    return int(update_performance_metrics(get_engine())["points"])
-
-
-@flow(name="daily-inference")
+@flow(name="daily-inference", on_failure=[record_failure_hook])
 def daily_inference(as_of_date: date | None = None, lookback_days: int | None = None) -> int:
     """Run the daily path end to end; returns the number of predictions written."""
     config = load_flows_config()
@@ -431,9 +421,7 @@ def daily_inference(as_of_date: date | None = None, lookback_days: int | None = 
     quality_gate(start, end, end)  # raises -> halts before features/predictions
     rebuild_features()
     n_predictions = write_predictions_step(as_of_date)
-    # The lagging half of monitoring: score predictions made ~21 trading days ago.
-    resolve_step(end)
-    performance_step()
+    daily_monitoring(end)  # drift -> resolve -> rolling metrics -> alerts
     return n_predictions
 
 
