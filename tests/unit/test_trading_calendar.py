@@ -90,15 +90,23 @@ def test_offsets_always_land_on_trading_days_and_round_trip():
 
 
 def test_dates_before_the_verified_range_are_refused():
-    with pytest.raises(ValueError, match="verified range"):
+    with pytest.raises(ValueError, match="outside the calendar"):
         is_trading_day(date(2001, 9, 11))
 
 
 def test_an_offset_that_walks_out_of_range_is_refused():
     # The input is in range but the result is not: the count of sessions before
     # valid_from (2010-01-01) cannot be trusted, so it must not be returned.
-    with pytest.raises(ValueError, match="verified range"):
+    with pytest.raises(ValueError, match="outside the calendar"):
         add_trading_days(date(2010, 1, 6), -10)
+
+
+def test_dates_past_the_holiday_rules_are_refused():
+    # No holidays are generated after 2100, so 2150-12-25 would wrongly look open.
+    with pytest.raises(ValueError, match="outside the calendar"):
+        is_trading_day(date(2150, 12, 25))
+    with pytest.raises(ValueError, match="outside the calendar"):
+        add_trading_days(date(2100, 12, 20), 30)
 
 
 def test_adhoc_closures_are_well_formed():

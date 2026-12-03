@@ -141,6 +141,18 @@ def test_data_that_is_not_current_is_reported_stale(engine, model_info, latest_d
         Path(summary["artifact_path"]).unlink(missing_ok=True)  # undone by the session restore)
 
 
+def test_a_thin_window_is_not_scored(engine, model_info):
+    # On the first feature date the trailing window holds one day (29 rows) instead of 21
+    # (609): far below min_coverage. Scoring it against thresholds learned on full windows
+    # would be biased toward false alerts, so it is reported, not assessed.
+    with engine.connect() as conn:
+        first = conn.execute(text("SELECT min(trade_date) FROM features")).scalar_one()
+    summary = generate_drift_report(engine, as_of_date=first)
+    assert summary["verdict"] == "insufficient_data"
+    assert "expected rows" in summary["reason"]
+    assert "assessed_verdict" not in summary
+
+
 def test_a_drift_config_that_no_longer_matches_the_calibration_is_refused(
     engine, model_info, latest_date, monkeypatch
 ):

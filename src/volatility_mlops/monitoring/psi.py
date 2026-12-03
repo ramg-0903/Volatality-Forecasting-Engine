@@ -29,7 +29,7 @@ class DriftConfig:
     """Drift-monitoring parameters from ``config/drift.yml`` (see the file for meaning)."""
 
     current_window_days: int
-    min_observations: int
+    min_coverage: float
     psi_bins: int
     exclude_groups: tuple[str, ...]
     calibration_windows: int
@@ -48,7 +48,7 @@ def load_drift_config(path: Path = DRIFT_CONFIG_PATH) -> DriftConfig:
     data = yaml.safe_load(path.read_text())
     return DriftConfig(
         current_window_days=int(data["current_window_days"]),
-        min_observations=int(data["min_observations"]),
+        min_coverage=float(data["min_coverage"]),
         psi_bins=int(data["psi_bins"]),
         exclude_groups=tuple(data.get("exclude_groups", [])),
         calibration_windows=int(data["calibration_windows"]),

@@ -3,10 +3,11 @@
 Marked ``integration``: needs Postgres (features) and a Production model. The headline
 guarantees: predictions are version-stamped, re-running is idempotent and keeps each
 row's original ``created_at``, a corrupt forecast is rejected rather than written, an
-in-sample date cannot be written as ``live``, a forecast is keyed by model name, version
-and source (live and backfill rows for one date coexist), and a ticker missing from the
-latest date is reported rather than given a forecast from an older row. Rows written here
-are undone by the session restore in ``conftest.py``.
+in-sample date cannot be written as ``live``, an issued live forecast is never changed,
+a forecast is keyed by model name, version and source (live and backfill rows for one
+date coexist), and a ticker missing from the latest date is reported rather than given a
+forecast from an older row. Rows written here are undone by the session restore in
+``conftest.py``.
 """
 
 from __future__ import annotations
@@ -122,6 +123,40 @@ def test_in_sample_date_cannot_be_written_as_live(engine, model_and_info):
     assert _count(engine, info["version"]) == before
 
 
+def test_an_issued_live_forecast_cannot_be_changed(engine, model_and_info):
+    # What the model said at a close is a record: a later re-run with different numbers
+    # (e.g. after a feature correction) is refused and the stored forecast is untouched.
+    model, info = model_and_info
+    write_predictions(engine, model, info)
+    with engine.connect() as conn:
+        key = conn.execute(
+            text(
+                "SELECT ticker, as_of_date, predicted_vol FROM predictions "
+                "WHERE model_name = :m AND model_version = :v AND source = 'live' "
+                "ORDER BY as_of_date DESC, ticker LIMIT 1"
+            ),
+            {"m": info["name"], "v": str(info["version"])},
+        ).one()
+    frame = pd.DataFrame(
+        {
+            "ticker": [key.ticker],
+            "trade_date": [key.as_of_date],
+            "predicted_vol": [float(key.predicted_vol) * 1.1],
+        }
+    )
+    with pytest.raises(ValueError, match="never rewritten"):
+        upsert_prediction_frame(engine, frame, info, source="live")
+    with engine.connect() as conn:
+        stored = conn.execute(
+            text(
+                "SELECT predicted_vol FROM predictions WHERE ticker = :t AND as_of_date = :d "
+                "AND model_name = :m AND model_version = :v AND source = 'live'"
+            ),
+            {"t": key.ticker, "d": key.as_of_date, "m": info["name"], "v": str(info["version"])},
+        ).scalar_one()
+    assert stored == key.predicted_vol
+
+
 def test_live_and_backfill_rows_for_one_date_coexist(engine, model_and_info):
     # Once a live date matures, the backfill demo also forecasts it: that must add a
     # separate backfill row, never overwrite (or collide with) the live one.
@@ -136,7 +171,7 @@ def test_live_and_backfill_rows_for_one_date_coexist(engine, model_and_info):
     frame = pd.DataFrame(
         {"ticker": [key.ticker], "trade_date": [key.as_of_date], "predicted_vol": [0.2]}
     )
-    upsert_prediction_frame(engine, frame, info, 21, source="backfill")
+    upsert_prediction_frame(engine, frame, info, source="backfill")
     with engine.connect() as conn:
         sources = (
             conn.execute(
@@ -176,7 +211,7 @@ def test_same_version_of_two_different_models_does_not_collide(engine, model_and
         {"ticker": [key.ticker], "trade_date": [key.as_of_date], "predicted_vol": [0.123]}
     )
     try:
-        upsert_prediction_frame(engine, frame, other, 21, source="backfill")
+        upsert_prediction_frame(engine, frame, other, source="backfill")
         with engine.connect() as conn:
             rows = conn.execute(
                 text(

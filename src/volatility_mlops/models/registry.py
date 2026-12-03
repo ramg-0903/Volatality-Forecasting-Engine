@@ -127,9 +127,9 @@ def register_pipeline(
             it (the frozen drift reference, build-plan section 10.2) and the drift
             thresholds calibrated on it are attached to this run, and its last
             ``trade_date`` is stamped on the version as the ``train_end`` tag (see
-            :func:`model_train_end`). When omitted, none of this is recorded (the drift
-            monitor backfills its baseline on first use; live predictions are refused
-            until the version carries ``train_end``).
+            :func:`model_train_end`). When omitted, none of this is recorded: the
+            drift monitor refuses such a version (``load_drift_baseline`` raises) and live
+            predictions are refused because there is no ``train_end``.
 
     Returns:
         The registered version number now in ``stage``.

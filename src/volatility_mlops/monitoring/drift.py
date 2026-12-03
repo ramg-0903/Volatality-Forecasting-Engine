@@ -40,6 +40,7 @@ from sqlalchemy.engine import Engine
 
 from volatility_mlops.db.engine import get_engine
 from volatility_mlops.features.contract import load_feature_contract
+from volatility_mlops.ingestion.universe import load_universe
 from volatility_mlops.models.registry import get_production_info, load_production_model
 from volatility_mlops.monitoring.calibration import PREDICTION_COLUMN, assess_drift
 from volatility_mlops.monitoring.psi import load_drift_config, window_statistics
@@ -194,8 +195,14 @@ def generate_drift_report(engine: Engine, as_of_date: date | None = None) -> dic
         ),
     }
     artifact_path: str | None = None
-    if len(current) < config.min_observations:
-        verdict, reason = "insufficient_data", "current window below min_observations"
+    expected_rows = len(load_universe().members) * config.current_window_days
+    stats["expected_rows"] = expected_rows
+    if len(current) < config.min_coverage * expected_rows:
+        verdict, reason = (
+            "insufficient_data",
+            f"current window has {len(current)} of {expected_rows} expected rows "
+            f"(below min_coverage {config.min_coverage:.0%})",
+        )
     else:
         current = current.assign(**{PREDICTION_COLUMN: predict(current)})
         psi_by, range_by = window_statistics(

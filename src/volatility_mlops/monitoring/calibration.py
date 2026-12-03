@@ -27,11 +27,21 @@ prediction-drift check of section 10.2.
 Limits, stated plainly:
 
 - The false-alarm targets hold on the calibration windows by construction (the thresholds
-  are their quantiles), so a rate measured on overlapping "held-out" windows of the same
-  history is in-sample too; an honest estimate needs a later, time-separated period.
-- On the real data ``predicted_vol``'s PSI saturates, so it is range-checked only: a
-  forecast leaving the training range is caught, but one collapsing *inside* it (e.g. a
-  near-constant output) is not.
+  are their quantiles), so a rate measured on overlapping windows of the same history is
+  in-sample too. On a later period the rate depends heavily on the period: calibrated to
+  2021-10, 2022-26 alerts on ~45% of windows (rate hikes, an inverted curve -- arguably
+  real regime change); calibrated to 2023-05, 2023-26 alerts on 0-3%. There is no single
+  honest "out-of-sample false-alarm rate" to quote.
+- With ~1000 heavily overlapping windows the joint quantiles land near 0.99 (warning) and
+  0.999 (alert), so an alert threshold is roughly the worst episode in training: "alert"
+  means "beyond anything the model was trained on". Some alert thresholds sit at the
+  maximum PSI attainable with ``psi_bins`` bins (or a range share of 1.0) and cannot trip
+  on their own; for a few columns warning and alert differ by less than one row. The
+  thresholds also move slightly with ``calibration_seed`` (which windows are drawn).
+- Forecast drift is weak. ``predicted_vol``'s PSI saturates, so it is range-checked
+  only, and a tree model cannot extrapolate: even tripled volatility inputs move ~2% of
+  forecasts out of the training range. Input drift is caught by the feature columns, not
+  by ``predicted_vol``; a forecast collapsing *inside* its range is not caught at all.
 - ``predicted_vol`` on the training rows is the model's in-sample fit; live forecasts are
   out-of-sample and may be slightly more dispersed for that reason alone.
 """

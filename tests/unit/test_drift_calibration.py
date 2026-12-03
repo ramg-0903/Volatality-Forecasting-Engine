@@ -29,7 +29,7 @@ from volatility_mlops.monitoring.psi import DriftConfig, window_statistics
 
 CONFIG = DriftConfig(
     current_window_days=21,
-    min_observations=30,
+    min_coverage=0.8,
     psi_bins=10,
     exclude_groups=(),
     calibration_windows=300,

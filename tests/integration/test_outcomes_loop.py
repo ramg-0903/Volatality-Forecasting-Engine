@@ -39,9 +39,7 @@ def backfilled(engine):
     info = get_production_info()
     if not info:
         pytest.skip("no Production model registered; run `make register` first")
-    n = backfill_predictions(
-        engine, load_production_model(), info, n_days=BACKFILL_DAYS, horizon_days=21
-    )
+    n = backfill_predictions(engine, load_production_model(), info, n_days=BACKFILL_DAYS)
     assert n > 0
     return info
 
@@ -58,9 +56,7 @@ def _scalar(engine, sql: str, **params):
 
 def test_backfill_rows_are_marked_and_rerun_is_idempotent(engine, backfilled):
     before = _scalar(engine, "SELECT count(*) FROM predictions WHERE source = 'backfill'")
-    backfill_predictions(
-        engine, load_production_model(), backfilled, n_days=BACKFILL_DAYS, horizon_days=21
-    )
+    backfill_predictions(engine, load_production_model(), backfilled, n_days=BACKFILL_DAYS)
     after = _scalar(engine, "SELECT count(*) FROM predictions WHERE source = 'backfill'")
     assert before == after > 0
 

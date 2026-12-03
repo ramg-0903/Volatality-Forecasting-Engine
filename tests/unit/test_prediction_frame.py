@@ -19,13 +19,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
-from volatility_mlops.features.target import HORIZON
-from volatility_mlops.flows.daily import (
-    FLOWS_CONFIG_PATH,
-    _require_out_of_sample,
-    load_flows_config,
-    upsert_prediction_frame,
-)
+from volatility_mlops.flows.daily import _require_out_of_sample, upsert_prediction_frame
 from volatility_mlops.models.registry import model_train_end
 
 # Trained on labels through 2026-06-01. Its last label covers the next 21 NYSE sessions
@@ -46,10 +40,19 @@ def _frame(vols: list[float], tickers: list[str] | None = None) -> pd.DataFrame:
 
 
 class _FakeEngine:
-    """Records upserted rows; ``known`` = (ticker, date) pairs whose outcome is in features."""
+    """Records upserted rows and answers the two live-write lookups.
 
-    def __init__(self, known: list[tuple[str, date]] | None = None) -> None:
+    ``known``: (ticker, date) pairs whose outcome is already in features.
+    ``issued``: (ticker, date, predicted_vol) live forecasts already stored.
+    """
+
+    def __init__(
+        self,
+        known: list[tuple[str, date]] | None = None,
+        issued: list[tuple[str, date, float]] | None = None,
+    ) -> None:
         self.known = known or []
+        self.issued = issued or []
         self.written: list[dict[str, Any]] = []
 
     @contextmanager
@@ -58,40 +61,41 @@ class _FakeEngine:
 
     begin = connect
 
-    def execute(self, _stmt: Any, params: Any) -> SimpleNamespace:
+    def execute(self, stmt: Any, params: Any) -> SimpleNamespace:
         if isinstance(params, list):  # the upsert: a batch of rows
             self.written.extend(params)
-        return SimpleNamespace(all=lambda: self.known)
+        rows = self.issued if "FROM predictions" in str(stmt) else self.known
+        return SimpleNamespace(all=lambda: rows)
 
 
 def test_unknown_source_is_rejected():
     with pytest.raises(ValueError, match="unknown prediction source"):
-        upsert_prediction_frame(None, _frame([0.2]), INFO, 21, source="replay")  # type: ignore[arg-type]
+        upsert_prediction_frame(None, _frame([0.2]), INFO, source="replay")  # type: ignore[arg-type]
 
 
 def test_missing_version_stamp_is_rejected():
     with pytest.raises(ValueError, match="stamp"):
-        upsert_prediction_frame(None, _frame([0.2]), {"name": "m"}, 21)  # type: ignore[arg-type]
+        upsert_prediction_frame(None, _frame([0.2]), {"name": "m"})  # type: ignore[arg-type]
 
 
 def test_non_positive_forecast_is_rejected():
     with pytest.raises(ValueError, match="non-positive"):
-        upsert_prediction_frame(None, _frame([0.2, 0.0]), INFO, 21, source="backfill")  # type: ignore[arg-type]
+        upsert_prediction_frame(None, _frame([0.2, 0.0]), INFO, source="backfill")  # type: ignore[arg-type]
 
 
 def test_duplicate_key_is_rejected():
     with pytest.raises(ValueError, match="duplicate"):
-        upsert_prediction_frame(None, _frame([0.2, 0.3], ["AAPL", "AAPL"]), INFO, 21)  # type: ignore[arg-type]
+        upsert_prediction_frame(None, _frame([0.2, 0.3], ["AAPL", "AAPL"]), INFO)  # type: ignore[arg-type]
 
 
 def test_empty_frame_writes_nothing():
-    assert upsert_prediction_frame(None, _frame([]), INFO, 21) == 0  # type: ignore[arg-type]
+    assert upsert_prediction_frame(None, _frame([]), INFO) == 0  # type: ignore[arg-type]
 
 
 def test_as_of_date_must_be_a_trading_day():
     frame = _frame([0.2]).assign(trade_date=date(2025, 11, 27))  # Thanksgiving
     with pytest.raises(ValueError, match="not NYSE trading days"):
-        upsert_prediction_frame(None, frame, INFO, 21)  # type: ignore[arg-type]
+        upsert_prediction_frame(None, frame, INFO)  # type: ignore[arg-type]
 
 
 # --- live forecasts must be out of sample ---------------------------------------------
@@ -105,7 +109,7 @@ def test_train_end_is_read_from_the_version_tag():
 def test_live_write_without_train_end_is_refused():
     untagged = {k: v for k, v in INFO.items() if k != "tags"}
     with pytest.raises(ValueError, match="train_end"):
-        upsert_prediction_frame(None, _frame([0.2]), untagged, 21)  # type: ignore[arg-type]
+        upsert_prediction_frame(None, _frame([0.2]), untagged)  # type: ignore[arg-type]
 
 
 def test_live_write_inside_the_training_period_is_refused():
@@ -113,20 +117,20 @@ def test_live_write_inside_the_training_period_is_refused():
     # past it: the forecast is now in-sample and cannot be called live.
     later = {**INFO, "tags": {"train_end": "2026-08-10"}}
     with pytest.raises(ValueError, match="in-sample"):
-        upsert_prediction_frame(None, _frame([0.2]), later, 21)  # type: ignore[arg-type]
+        upsert_prediction_frame(None, _frame([0.2]), later)  # type: ignore[arg-type]
 
 
 def test_in_sample_dates_may_be_written_as_backfill():
     # Same in-sample batch, labelled honestly: passes every check and is written.
     later = {**INFO, "tags": {"train_end": "2026-08-10"}}
     engine = _FakeEngine()
-    assert upsert_prediction_frame(engine, _frame([0.2]), later, 21, source="backfill") == 1  # type: ignore[arg-type]
+    assert upsert_prediction_frame(engine, _frame([0.2]), later, source="backfill") == 1  # type: ignore[arg-type]
     assert [r["source"] for r in engine.written] == ["backfill"]
 
 
 def test_live_write_is_written_when_out_of_sample_and_unresolved():
     engine = _FakeEngine()
-    assert upsert_prediction_frame(engine, _frame([0.2, 0.3]), INFO, 21) == 2  # type: ignore[arg-type]
+    assert upsert_prediction_frame(engine, _frame([0.2, 0.3]), INFO) == 2  # type: ignore[arg-type]
     assert {r["source"] for r in engine.written} == {"live"}
     assert {r["resolves"] for r in engine.written} == {date(2026, 9, 1)}  # 21 sessions on
 
@@ -136,13 +140,35 @@ def test_live_write_whose_outcome_is_already_known_is_refused():
     # (e.g. --date on an old date): that is hindsight, not a live forecast.
     engine = _FakeEngine(known=[("T1", date(2026, 8, 3))])
     with pytest.raises(ValueError, match="already known"):
-        upsert_prediction_frame(engine, _frame([0.2, 0.3]), INFO, 21)  # type: ignore[arg-type]
+        upsert_prediction_frame(engine, _frame([0.2, 0.3]), INFO)  # type: ignore[arg-type]
     assert engine.written == []
 
 
-def test_non_positive_horizon_is_rejected():
-    with pytest.raises(ValueError, match="horizon_days"):
-        upsert_prediction_frame(None, _frame([0.2]), INFO, 0)  # type: ignore[arg-type]
+def test_an_issued_live_forecast_is_never_changed():
+    # T0 was already issued at 0.2 on this date; a re-run that now says 0.25 (e.g. after
+    # a feature correction) must not rewrite the record of what the model said.
+    engine = _FakeEngine(issued=[("T0", date(2026, 8, 3), 0.2)])
+    with pytest.raises(ValueError, match="never rewritten"):
+        upsert_prediction_frame(engine, _frame([0.25, 0.3]), INFO)  # type: ignore[arg-type]
+    assert engine.written == []
+
+
+def test_an_identical_live_rerun_is_allowed():
+    engine = _FakeEngine(issued=[("T0", date(2026, 8, 3), 0.2), ("T1", date(2026, 8, 3), 0.3)])
+    assert upsert_prediction_frame(engine, _frame([0.2, 0.3]), INFO) == 2  # type: ignore[arg-type]
+
+
+def test_a_backfill_row_may_be_recomputed():
+    # Backfill rows are demo rows, regenerated after the fact by design; only live is frozen.
+    engine = _FakeEngine(issued=[("T0", date(2026, 8, 3), 0.2)])
+    later = {**INFO, "tags": {"train_end": "2026-08-10"}}
+    assert upsert_prediction_frame(engine, _frame([0.25]), later, source="backfill") == 1  # type: ignore[arg-type]
+
+
+def test_resolves_on_is_one_label_horizon_after_the_as_of_date():
+    engine = _FakeEngine()
+    upsert_prediction_frame(engine, _frame([0.2]), INFO)  # type: ignore[arg-type]
+    assert [(r["horizon"], r["resolves"]) for r in engine.written] == [(21, date(2026, 9, 1))]
 
 
 @pytest.mark.parametrize(
@@ -156,21 +182,7 @@ def test_non_positive_horizon_is_rejected():
 )
 def test_out_of_sample_boundary_is_exactly_one_horizon_after_train_end(as_of, allowed):
     if allowed:
-        _require_out_of_sample([as_of], INFO, 21)
+        _require_out_of_sample([as_of], INFO)
     else:
         with pytest.raises(ValueError, match="in-sample"):
-            _require_out_of_sample([as_of], INFO, 21)
-
-
-def test_prediction_horizon_must_match_the_label_horizon(tmp_path):
-    # resolves_on and the in-sample gate use flows.yml; the label scored against uses
-    # features/target.py. If they disagreed, predictions would be scored on the wrong day.
-    assert load_flows_config().prediction_horizon_days == HORIZON
-    bad = tmp_path / "flows.yml"
-    bad.write_text(
-        FLOWS_CONFIG_PATH.read_text().replace(
-            "prediction_horizon_days: 21", "prediction_horizon_days: 10"
-        )
-    )
-    with pytest.raises(ValueError, match="label horizon"):
-        load_flows_config(bad)
+            _require_out_of_sample([as_of], INFO)

@@ -45,7 +45,7 @@ from pandas.tseries.offsets import CustomBusinessDay
 
 CALENDAR_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "calendar.yml"
 
-# Regular holidays are generated across this span; far wider than any date we touch.
+# Regular holidays are generated up to this date; past it every weekday would look open.
 _RULES_END = date(2100, 12, 31)
 
 
@@ -84,10 +84,14 @@ def _calendar() -> tuple[date, pd.DatetimeIndex, CustomBusinessDay]:
 
 
 def _check_range(d: date) -> pd.Timestamp:
-    """Refuse a date before ``valid_from``, where the closure list is not verified."""
+    """Refuse a date outside ``[valid_from, _RULES_END]``, where the answer would be wrong.
+
+    Before ``valid_from`` the closure list is not verified; after ``_RULES_END`` no
+    holidays are generated, so every weekday would silently count as a trading day.
+    """
     valid_from, _, _ = _calendar()
-    if d < valid_from:
-        raise ValueError(f"{d} is before the calendar's verified range (valid_from {valid_from})")
+    if not valid_from <= d <= _RULES_END:
+        raise ValueError(f"{d} is outside the calendar's range [{valid_from}, {_RULES_END}]")
     return pd.Timestamp(d)
 
 
@@ -126,8 +130,8 @@ def add_trading_days(d: date, n: int) -> date:
     direction of travel; ``n == 0`` rolls a non-trading ``d`` forward to the next session.
 
     Raises:
-        ValueError: If ``d`` or the result is before ``valid_from`` (e.g. a long negative
-            offset), where the closure list is not verified and the count could be wrong.
+        ValueError: If ``d`` or the result is outside ``[valid_from, 2100-12-31]`` (e.g. a
+            long negative offset), where the count could be wrong.
     """
     ts = _check_range(d)
     _, _, session = _calendar()
