@@ -46,6 +46,8 @@ MODEL_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "model.yml"
 _EXPERIMENT = "volatility-registry"
 # Model-version tag: last labelled training trade_date (ISO), see model_train_end().
 TRAIN_END_TAG = "train_end"
+# Model-version tag: mean walk-forward validation MAE, see model_validation_mae().
+VALIDATION_MAE_TAG = "validation_mae"
 
 
 @dataclass(frozen=True)
@@ -188,6 +190,17 @@ def model_train_end(info: dict[str, Any]) -> date | None:
     """
     value = (info.get("tags") or {}).get(TRAIN_END_TAG)
     return date.fromisoformat(value) if value else None
+
+
+def model_validation_mae(info: dict[str, Any]) -> float | None:
+    """The version's validation MAE (annualized vol points), or ``None`` if unrecorded.
+
+    Read from the ``validation_mae`` tag: the mean MAE over the walk-forward folds that
+    validated this configuration. It is the yardstick the accuracy alerts compare the
+    version's live rolling MAE against.
+    """
+    value = (info.get("tags") or {}).get(VALIDATION_MAE_TAG)
+    return float(value) if value else None
 
 
 def register_production_model(engine: Engine | None = None, model_name: str | None = None) -> int:

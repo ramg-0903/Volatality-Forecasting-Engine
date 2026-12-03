@@ -26,6 +26,7 @@ from volatility_mlops.db.engine import get_engine
 
 # Outputs of the code under test; restored wholesale. Parents before children (FK order).
 RESTORED_TABLES = (
+    "alerts",
     "predictions",
     "prediction_outcomes",
     "performance_metrics",

@@ -1,0 +1,23 @@
+# Alert rules (build-plan sections 9.4 and 10.4; decisions.md "Day 24 plan").
+#
+# Each rule turns monitoring output into warning/alert rows in the `alerts` table.
+# "Sustained" counts consecutive points, so one bad day never pages on its own.
+# Accuracy rules use LIVE predictions of the Production version only (backfill rows are
+# in-sample and never alert), compared with that version's own validation baseline.
+#
+# Measured on v1's five walk-forward folds (63-day test windows, normal quarters):
+# MAE 0.83x-1.19x its mean, MZ slope 0.73-1.37. The thresholds below sit outside that.
+
+drift:
+  sustained_sessions: 3        # assessed verdict "alert" on this many consecutive sessions -> alert
+
+performance:                   # rolling 63-day MAE / the version's validation MAE
+  warning_ratio: 1.2           # latest point this much worse -> warning (edge of normal: 1.19x seen)
+  alert_ratio: 1.4             # ... this much worse ...
+  alert_sustained_points: 5    # ... on this many consecutive points -> alert
+
+calibration:                   # Mincer-Zarnowitz slope of realized on predicted (1 = unbiased)
+  slope_low: 0.6               # outside [slope_low, slope_high] ...
+  slope_high: 1.4
+  sustained_points: 5          # ... on this many consecutive points -> warning (never an alert:
+                               # over 63 days the slope is noisy, 0.73-1.37 in normal quarters)
