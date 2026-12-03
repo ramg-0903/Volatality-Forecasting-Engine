@@ -1,7 +1,8 @@
 """Integration test for the registry: register -> promote -> load-by-stage -> predict.
 
 Marked ``integration`` (needs the MLflow server). Uses a throwaway registered model
-name and deletes it on teardown so the real registry stays clean.
+name and deletes it -- and the MLflow runs its versions were logged in -- on teardown, so
+the real registry and the tracking UI stay clean.
 """
 
 import contextlib
@@ -29,7 +30,10 @@ def _delete_test_model() -> None:
     configure_mlflow()
     client = MlflowClient()
     with contextlib.suppress(Exception):  # absent model is fine
+        run_ids = {v.run_id for v in client.search_model_versions(f"name='{TEST_MODEL}'")}
         client.delete_registered_model(TEST_MODEL)
+        for run_id in run_ids:
+            client.delete_run(run_id)
 
 
 @pytest.fixture(autouse=True)

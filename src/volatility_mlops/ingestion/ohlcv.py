@@ -41,6 +41,13 @@ _UPSERT_OHLCV = text(
         volume = EXCLUDED.volume,
         source = EXCLUDED.source,
         ingested_at = now()
+    -- touch the row (and its timestamp) only when a value actually changed: a re-run
+    -- with identical inputs leaves the table byte-for-byte unchanged (rule 5)
+    WHERE (raw_ohlcv.open, raw_ohlcv.high, raw_ohlcv.low, raw_ohlcv.close,
+           raw_ohlcv.adj_close, raw_ohlcv.volume, raw_ohlcv.source)
+          IS DISTINCT FROM
+          (EXCLUDED.open, EXCLUDED.high, EXCLUDED.low, EXCLUDED.close,
+           EXCLUDED.adj_close, EXCLUDED.volume, EXCLUDED.source)
     """
 )
 

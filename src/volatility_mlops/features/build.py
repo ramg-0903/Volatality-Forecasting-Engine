@@ -122,10 +122,16 @@ def _upsert_features(engine: Engine, df: pd.DataFrame, feature_cols: list[str]) 
         return 0
 
     placeholders = ", ".join(f":{c}" for c in cols)
-    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in cols if c not in ("ticker", "trade_date"))
+    value_cols = [c for c in cols if c not in ("ticker", "trade_date")]
+    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in value_cols)
+    # Touch a row (and computed_at) only when a value changed, so a rebuild on unchanged
+    # raw data leaves the table byte-for-byte unchanged (rule 5).
+    current = ", ".join(f"features.{c}" for c in value_cols)
+    incoming = ", ".join(f"EXCLUDED.{c}" for c in value_cols)
     stmt = text(
         f"INSERT INTO features ({', '.join(cols)}) VALUES ({placeholders}) "
-        f"ON CONFLICT (ticker, trade_date) DO UPDATE SET {updates}, computed_at = now()"
+        f"ON CONFLICT (ticker, trade_date) DO UPDATE SET {updates}, computed_at = now() "
+        f"WHERE ({current}) IS DISTINCT FROM ({incoming})"
     )
     with engine.begin() as conn:
         conn.execute(stmt, records)

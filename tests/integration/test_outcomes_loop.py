@@ -175,14 +175,14 @@ def _consistent(o) -> bool:
 
 @pytest.fixture
 def scored_backfill(engine, backfilled):
-    """One resolved backfill prediction; its forecast and label are restored afterwards."""
+    """One resolved backfill prediction; forecast, label and resolved_at restored after."""
     resolve_outcomes(engine)
     with engine.connect() as conn:
         row = conn.execute(
             text(
                 f"""
                 SELECT p.prediction_id, p.ticker, p.as_of_date, p.predicted_vol,
-                       f.{TARGET_COLUMN} AS label
+                       o.resolved_at, f.{TARGET_COLUMN} AS label
                 FROM predictions p JOIN prediction_outcomes o USING (prediction_id)
                 JOIN features f ON f.ticker = p.ticker AND f.trade_date = p.as_of_date
                 WHERE p.source = 'backfill' ORDER BY p.prediction_id LIMIT 1
@@ -201,6 +201,11 @@ def scored_backfill(engine, backfilled):
         )
     resolve_outcomes(engine)
     assert _consistent(_outcome(engine, row.prediction_id))
+    with engine.begin() as conn:  # re-scoring moved resolved_at; put the original back
+        conn.execute(
+            text("UPDATE prediction_outcomes SET resolved_at = :t WHERE prediction_id = :id"),
+            {"t": row.resolved_at, "id": row.prediction_id},
+        )
 
 
 def test_a_changed_forecast_is_rescored(engine, scored_backfill):

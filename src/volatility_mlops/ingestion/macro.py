@@ -42,6 +42,9 @@ _UPSERT_MACRO = text(
     ON CONFLICT (series_id, obs_date) DO UPDATE SET
         value = EXCLUDED.value,
         ingested_at = now()
+    -- touch the row (and its timestamp) only when a value actually changed: a re-run
+    -- with identical inputs leaves the table byte-for-byte unchanged (rule 5)
+    WHERE raw_macro.value IS DISTINCT FROM EXCLUDED.value
     """
 )
 

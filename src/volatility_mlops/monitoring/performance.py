@@ -83,7 +83,8 @@ def rolling_metrics(outcomes: pd.DataFrame, window_days: int, min_outcomes: int)
     for (name, version, source), group in outcomes.groupby(
         ["model_name", "model_version", "source"]
     ):
-        group = group.sort_values("as_of_date")
+        # stable: keep the input order within a date (deterministic float sums)
+        group = group.sort_values("as_of_date", kind="stable")
         dates = np.sort(group["as_of_date"].unique())
         as_of = group["as_of_date"].to_numpy()
         realized = group["realized_vol"].to_numpy(dtype=float)
@@ -130,11 +131,14 @@ def rolling_metrics(outcomes: pd.DataFrame, window_days: int, min_outcomes: int)
 
 _SELECT_RESOLVED = text(
     """
-    SELECT p.model_name, p.model_version, p.source, p.as_of_date, p.predicted_vol,
+    SELECT p.model_name, p.model_version, p.source, p.as_of_date, p.ticker, p.predicted_vol,
            o.realized_vol
     FROM prediction_outcomes o
     JOIN predictions p ON p.prediction_id = o.prediction_id
-    ORDER BY p.model_name, p.model_version, p.source, p.as_of_date
+    -- ticker breaks ties within a date: a fixed row order makes the float sums, and so
+    -- the stored metrics, bit-for-bit reproducible (otherwise re-runs differ in the last
+    -- digit and the change-guarded upsert would rewrite every row)
+    ORDER BY p.model_name, p.model_version, p.source, p.as_of_date, p.ticker
     """
 )
 
@@ -156,6 +160,14 @@ _UPSERT_METRICS = text(
         mz_slope     = EXCLUDED.mz_slope,
         mz_r2        = EXCLUDED.mz_r2,
         computed_at  = now()
+    -- touch the row (and its timestamp) only when a value actually changed: a re-run
+    -- with identical inputs leaves the table byte-for-byte unchanged (rule 5)
+    WHERE (performance_metrics.window_days, performance_metrics.window_start,
+           performance_metrics.n_outcomes, performance_metrics.mae, performance_metrics.rmse,
+           performance_metrics.qlike, performance_metrics.mz_slope, performance_metrics.mz_r2)
+          IS DISTINCT FROM
+          (EXCLUDED.window_days, EXCLUDED.window_start, EXCLUDED.n_outcomes, EXCLUDED.mae,
+           EXCLUDED.rmse, EXCLUDED.qlike, EXCLUDED.mz_slope, EXCLUDED.mz_r2)
     """
 )
 

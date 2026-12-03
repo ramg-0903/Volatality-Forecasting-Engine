@@ -122,6 +122,15 @@ _UPSERT_DRIFT = text(
         overall_verdict = EXCLUDED.overall_verdict,
         artifact_path   = EXCLUDED.artifact_path,
         created_at      = now()
+    -- touch the row (and its timestamp) only when a value actually changed: a re-run
+    -- with identical inputs leaves the table byte-for-byte unchanged (rule 5)
+    WHERE (drift_reports.reference_start, drift_reports.reference_end,
+           drift_reports.current_start, drift_reports.current_end, drift_reports.drift_stats,
+           drift_reports.overall_verdict, drift_reports.artifact_path)
+          IS DISTINCT FROM
+          (EXCLUDED.reference_start, EXCLUDED.reference_end, EXCLUDED.current_start,
+           EXCLUDED.current_end, EXCLUDED.drift_stats, EXCLUDED.overall_verdict,
+           EXCLUDED.artifact_path)
     """
 )
 

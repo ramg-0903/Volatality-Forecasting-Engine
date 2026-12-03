@@ -14,6 +14,7 @@ Marked ``integration``: needs Postgres (features + drift_reports) and a Producti
 from __future__ import annotations
 
 from datetime import timedelta
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -140,8 +141,13 @@ def test_data_that_is_not_current_is_reported_stale(engine, model_info, latest_d
     assert summary["verdict"] == "stale"
     assert summary["staleness_trading_days"] > load_drift_config().max_staleness_days
     assert summary["assessed_verdict"] in {"ok", "warning", "alert"}  # still recorded
-    with engine.begin() as conn:  # this probe date is not a real report
-        conn.execute(text("DELETE FROM drift_reports WHERE report_date = :d"), {"d": later})
+    with engine.begin() as conn:  # this probe date is not a real report: remove it
+        path = conn.execute(
+            text("DELETE FROM drift_reports WHERE report_date = :d RETURNING artifact_path"),
+            {"d": later},
+        ).scalar_one()
+    if path:
+        Path(path).unlink(missing_ok=True)
 
 
 def test_normal_history_does_not_alert(baseline):
