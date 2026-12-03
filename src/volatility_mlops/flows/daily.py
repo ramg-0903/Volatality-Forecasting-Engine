@@ -19,10 +19,16 @@ The resolve and rolling-metrics steps (Day 23) close the delayed-label loop: eac
 scores the predictions made ~21 trading days earlier. Drift and alert wiring (the rest of
 section 9.1) is Day 24.
 
-``write_predictions`` carries strict validation: it refuses to write without a model
-version stamp, rejects any non-finite or non-positive forecast, and checks the
-horizon maturity date is in the future -- so a corrupt batch fails loudly instead of
-landing in the table.
+``write_predictions`` carries strict validation (see ``upsert_prediction_frame``): it
+refuses to write without a model version stamp, rejects any non-finite or non-positive
+forecast, requires each as-of date to be an NYSE trading day with a maturity date after
+it, and refuses to label a forecast ``live`` when its as-of date overlaps the model's own
+training data -- so a corrupt or in-sample batch fails loudly instead of landing in the
+table as live accuracy.
+
+``--date`` re-runs the flow for a past as-of date. That is only a *live* forecast if the
+Production model had not yet seen that period; for any earlier date the write is refused
+(use ``make backfill-predictions`` for in-sample demo rows).
 
 Run once::
 
@@ -52,7 +58,12 @@ from volatility_mlops.ingestion.macro import FredCsvProvider, ingest_macro, load
 from volatility_mlops.ingestion.ohlcv import ingest_ohlcv
 from volatility_mlops.ingestion.providers import YFinanceProvider
 from volatility_mlops.ingestion.universe import load_universe, seed_dim_ticker
-from volatility_mlops.models.registry import get_production_info, load_production_model
+from volatility_mlops.models.registry import (
+    TRAIN_END_TAG,
+    get_production_info,
+    load_production_model,
+    model_train_end,
+)
 from volatility_mlops.monitoring.performance import update_performance_metrics
 from volatility_mlops.monitoring.resolve import resolve_outcomes
 from volatility_mlops.quality.runner import run_quality_checks
@@ -100,10 +111,13 @@ _UPSERT_PREDICTIONS = text(
         model_stage   = EXCLUDED.model_stage,
         resolves_on   = EXCLUDED.resolves_on,
         horizon_days  = EXCLUDED.horizon_days,
-        source        = EXCLUDED.source,
-        created_at    = now()
+        source        = EXCLUDED.source
     """
 )
+# created_at is deliberately NOT updated on conflict: it records when the forecast was
+# first made, which is the audit trail ("was this written before its outcome was known?").
+# source IS written, but a trigger (migration 0005) rejects any change to it, so a write
+# that would relabel an existing live row as backfill (or the reverse) fails the batch.
 
 PREDICTION_SOURCES = ("live", "backfill")
 
@@ -112,6 +126,31 @@ def _require_stamp(info: dict[str, Any]) -> None:
     """Refuse to write a prediction that cannot be traced to a registry version."""
     if not info.get("name") or not info.get("version"):
         raise ValueError("Refusing to write predictions without a model name/version stamp.")
+
+
+def _require_out_of_sample(dates: list[date], info: dict[str, Any], horizon_days: int) -> None:
+    """Refuse ``live`` forecasts whose as-of date overlaps the model's training data.
+
+    The model was fit on labels up to ``train_end``; the label of that row covers the
+    ``horizon_days`` sessions after it. A forecast made at the close of ``d`` targets the
+    sessions after ``d``, so it is out of sample only when ``d`` is at least
+    ``horizon_days`` sessions after ``train_end``.
+    """
+    train_end = model_train_end(info)
+    if train_end is None:
+        raise ValueError(
+            f"model {info['name']} v{info['version']} has no {TRAIN_END_TAG!r} tag, so it "
+            "cannot be verified that its forecasts are out of sample; refusing a live write"
+        )
+    first_live = add_trading_days(train_end, horizon_days)
+    early = sorted({d for d in dates if d < first_live})
+    if early:
+        raise ValueError(
+            f"as-of dates {early[0]}..{early[-1]} overlap the training data of model "
+            f"v{info['version']} (labels through {train_end}, realized volatility seen "
+            f"through {first_live}); forecasts for them are in-sample and cannot be written "
+            "as 'live' -- use source='backfill' (make backfill-predictions)"
+        )
 
 
 def upsert_prediction_frame(
@@ -133,15 +172,19 @@ def upsert_prediction_frame(
         info: Registry metadata; must contain non-empty ``name`` and ``version``.
         horizon_days: Forecast horizon in NYSE trading days; ``resolves_on`` is set to the
             trading day ``horizon_days`` sessions after the as-of date.
-        source: ``"live"`` or ``"backfill"``.
+        source: ``"live"`` (made on the day, out of sample) or ``"backfill"`` (generated
+            after the fact for past dates; in-sample). A ``live`` batch is refused if any
+            as-of date overlaps the model's training data (see ``_require_out_of_sample``).
 
     Returns:
         The number of rows upserted.
 
     Raises:
         ValueError: On a missing stamp, an unknown source, a non-finite or non-positive
-            forecast, an as-of date that is not a trading day, a duplicate key, or a
-            maturity date not after the as-of date.
+            forecast, an as-of date that is not a trading day, a duplicate key, a
+            maturity date not after the as-of date, or an in-sample ``live`` date.
+        sqlalchemy.exc.IntegrityError: If the batch would change the ``source`` of an
+            existing prediction (rejected by the database; nothing is written).
     """
     _require_stamp(info)
     if source not in PREDICTION_SOURCES:
@@ -165,6 +208,8 @@ def upsert_prediction_frame(
         raise ValueError("duplicate (ticker, as_of_date) in the prediction batch")
     if not (df["resolves_on"] > df["trade_date"]).all():
         raise ValueError("resolves_on must be strictly after the prediction date")
+    if source == "live":
+        _require_out_of_sample(list(df["trade_date"]), info, horizon_days)
 
     records = [
         {
@@ -194,9 +239,10 @@ def write_predictions(
 ) -> int:
     """Forecast each ticker's latest feature row and upsert the predictions.
 
-    Strict validation: refuses to write without a model name+version stamp, rejects a
-    forecast that is non-finite or non-positive (vols must be > 0), requires every
-    maturity date to be in the future, and forbids duplicate keys in the batch.
+    Written as ``source="live"`` through ``upsert_prediction_frame``, which refuses a
+    missing name+version stamp, a non-finite or non-positive forecast, a maturity date
+    not after the as-of date, duplicate keys, and any as-of date that overlaps the
+    model's own training data (an in-sample forecast is not a live one).
 
     Args:
         engine: Application-database engine.
@@ -209,7 +255,8 @@ def write_predictions(
         The number of prediction rows upserted.
 
     Raises:
-        ValueError: On a missing stamp, a corrupt forecast, or a malformed batch.
+        ValueError: On a missing stamp, a corrupt forecast, a malformed batch, or an
+            in-sample as-of date.
     """
     _require_stamp(info)
     horizon = (

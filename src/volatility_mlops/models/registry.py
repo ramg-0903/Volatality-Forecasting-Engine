@@ -14,6 +14,7 @@ Run as a module to (re)register and promote the production model::
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,8 @@ from volatility_mlops.monitoring.reference import (
 # repo_root/src/volatility_mlops/models/registry.py -> parents[3] == repo root
 MODEL_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "model.yml"
 _EXPERIMENT = "volatility-registry"
+# Model-version tag: last labelled training trade_date (ISO), see model_train_end().
+TRAIN_END_TAG = "train_end"
 
 
 @dataclass(frozen=True)
@@ -122,8 +125,11 @@ def register_pipeline(
             ``"Staging"`` so the promotion gate decides whether it reaches Production.
         reference_features: The model's full labelled training panel. A capped sample of
             it (the frozen drift reference, build-plan section 10.2) and the drift
-            thresholds calibrated on it are attached to this run. When omitted, nothing
-            is logged (the drift monitor backfills on first use).
+            thresholds calibrated on it are attached to this run, and its last
+            ``trade_date`` is stamped on the version as the ``train_end`` tag (see
+            :func:`model_train_end`). When omitted, none of this is recorded (the drift
+            monitor backfills its baseline on first use; live predictions are refused
+            until the version carries ``train_end``).
 
     Returns:
         The registered version number now in ``stage``.
@@ -166,7 +172,22 @@ def register_pipeline(
         model_name, version, stage, archive_existing_versions=(stage == "Production")
     )
     client.set_model_version_tag(model_name, version, "git_sha", git_sha())
+    if reference_features is not None:
+        train_end = pd.Timestamp(reference_features["trade_date"].max()).date()
+        client.set_model_version_tag(model_name, version, TRAIN_END_TAG, train_end.isoformat())
     return int(version)
+
+
+def model_train_end(info: dict[str, Any]) -> date | None:
+    """Last labelled ``trade_date`` the model version was trained on, or ``None``.
+
+    Read from the version's ``train_end`` tag (set at registration). The training label
+    of that row looks 21 trading days further ahead, so the model has seen realized
+    volatility up to ``train_end`` + 21 sessions: a forecast made before then overlaps
+    its own training data and is in-sample.
+    """
+    value = (info.get("tags") or {}).get(TRAIN_END_TAG)
+    return date.fromisoformat(value) if value else None
 
 
 def register_production_model(engine: Engine | None = None, model_name: str | None = None) -> int:

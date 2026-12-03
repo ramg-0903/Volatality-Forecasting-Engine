@@ -1,7 +1,8 @@
 """Unit tests for the rolling performance series (build-plan section 10.3 / Day 23).
 
 Pure: no database. Checks window boundaries, the full-window rule, the minimum-outcomes
-rule, per-model separation, and that the metric values match a hand computation.
+rule, per-model and per-source separation, and that the metric values match a hand
+computation.
 """
 
 from __future__ import annotations
@@ -16,7 +17,9 @@ from volatility_mlops.metrics.metrics import compute_metrics
 from volatility_mlops.monitoring.performance import load_performance_config, rolling_metrics
 
 
-def _outcomes(n_dates: int, per_date: int = 3, version: str = "1", seed: int = 0) -> pd.DataFrame:
+def _outcomes(
+    n_dates: int, per_date: int = 3, version: str = "1", seed: int = 0, source: str = "backfill"
+) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
     start = date(2025, 1, 1)
     rows = []
@@ -27,6 +30,7 @@ def _outcomes(n_dates: int, per_date: int = 3, version: str = "1", seed: int = 0
                 {
                     "model_name": "volatility-challenger",
                     "model_version": version,
+                    "source": source,
                     "as_of_date": start + timedelta(days=d),
                     "realized_vol": realized,
                     "predicted_vol": realized * float(rng.uniform(0.8, 1.2)),
@@ -83,13 +87,32 @@ def test_model_versions_are_never_pooled():
     assert (out["n_outcomes"] == 3 * 3).all()  # each point counts one model's rows only
 
 
+def test_live_and_backfill_are_never_pooled():
+    # Same model, same dates: in-sample backfill rows must not leak into the live series.
+    live = _outcomes(5, source="live", seed=2)
+    backfill = _outcomes(5, source="backfill", seed=3)
+    out = rolling_metrics(pd.concat([live, backfill]), window_days=3, min_outcomes=1)
+    assert set(out["source"]) == {"live", "backfill"}
+    assert (out["n_outcomes"] == 3 * 3).all()  # each point counts one source's rows only
+    alone = rolling_metrics(live, window_days=3, min_outcomes=1)
+    mixed_live = out[out["source"] == "live"].reset_index(drop=True)
+    assert np.allclose(mixed_live["qlike"], alone["qlike"])  # live numbers unaffected
+
+
 def test_empty_input_gives_empty_frame_with_columns():
     empty = pd.DataFrame(
-        columns=["model_name", "model_version", "as_of_date", "realized_vol", "predicted_vol"]
+        columns=[
+            "model_name",
+            "model_version",
+            "source",
+            "as_of_date",
+            "realized_vol",
+            "predicted_vol",
+        ]
     )
     out = rolling_metrics(empty, window_days=63, min_outcomes=1)
     assert out.empty
-    assert {"metric_date", "qlike", "n_outcomes"} <= set(out.columns)
+    assert {"metric_date", "source", "qlike", "n_outcomes"} <= set(out.columns)
 
 
 def test_performance_config_loads_from_yaml():

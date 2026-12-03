@@ -1,4 +1,6 @@
-"""Repair ``predictions.resolves_on`` with the NYSE trading calendar (Day 23 follow-up).
+"""One-off repairs for rows and models written before a fix (idempotent).
+
+1. ``resolves_on`` (Day 23 follow-up, ``make repair-resolves-on``).
 
 Predictions written before ``trading_calendar.py`` existed had ``resolves_on`` computed
 with a Mon-Fri business-day count that ignored market holidays, so on most rows it was
@@ -10,20 +12,39 @@ Idempotent: a second run changes nothing. Outcomes already in ``prediction_outco
 valid -- the resolver also required the realized label to be observable, so none was
 scored early.
 
+2. The ``train_end`` model-version tag (monitoring review, ``make repair-train-end``).
+The live prediction writer refuses forecasts it cannot prove are out of sample, using the
+``train_end`` tag set at registration. A version registered before the tag existed gets
+it from the training span recorded in its drift calibration artifact
+(``reference/drift_calibration.json``), which was computed from that version's training
+panel -- never from today's data, which may extend past what the model saw.
+
 Run once::
 
-    python -m volatility_mlops.monitoring.repair
+    python -m volatility_mlops.monitoring.repair              # resolves_on
+    python -m volatility_mlops.monitoring.repair --train-end  # Production model's tag
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import logging
+from pathlib import Path
+from typing import Any
 
 import pandas as pd
+from mlflow.tracking import MlflowClient
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from volatility_mlops.db.engine import get_engine
+from volatility_mlops.models.registry import TRAIN_END_TAG, get_production_info
+from volatility_mlops.models.tracking import configure_mlflow
+from volatility_mlops.monitoring.reference import (
+    CALIBRATION_FILENAME,
+    download_reference_artifact,
+)
 from volatility_mlops.trading_calendar import add_trading_days
 
 log = logging.getLogger(__name__)
@@ -55,9 +76,52 @@ def repair_resolves_on(engine: Engine) -> int:
     return len(records)
 
 
-def main() -> int:
-    """Repair ``resolves_on`` on every prediction once."""
+def repair_train_end_tag(info: dict[str, Any]) -> str | None:
+    """Tag a model version with ``train_end`` from its drift calibration, if untagged.
+
+    Args:
+        info: Registry metadata (``name``, ``version``, ``run_id``, ``tags``).
+
+    Returns:
+        The ISO date tagged, or ``None`` if the version was already tagged.
+
+    Raises:
+        ValueError: If the version has no calibration artifact to take the span from.
+    """
+    if (info.get("tags") or {}).get(TRAIN_END_TAG):
+        return None
+    configure_mlflow()
+    path = download_reference_artifact(info["run_id"], CALIBRATION_FILENAME)
+    if path is None:
+        raise ValueError(
+            f"model {info['name']} v{info['version']} has no drift calibration; run "
+            "`make drift` once to build it, then repeat this repair"
+        )
+    train_end = str(json.loads(Path(path).read_text())["train_end"])
+    MlflowClient().set_model_version_tag(info["name"], info["version"], TRAIN_END_TAG, train_end)
+    return train_end
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run one repair once (``resolves_on`` by default)."""
     logging.basicConfig(level=logging.INFO)
+    parser = argparse.ArgumentParser(description="One-off idempotent repairs.")
+    parser.add_argument(
+        "--train-end", action="store_true", help="tag the Production model with train_end"
+    )
+    args = parser.parse_args(argv)
+    if args.train_end:
+        info = get_production_info()
+        if not info:
+            print("no Production model registered.")
+            return 1
+        tagged = repair_train_end_tag(info)
+        print(
+            f"tagged {info['name']} v{info['version']} train_end={tagged}."
+            if tagged
+            else f"{info['name']} v{info['version']} already has train_end."
+        )
+        return 0
     n = repair_resolves_on(get_engine())
     print(f"repaired resolves_on on {n} predictions.")
     return 0

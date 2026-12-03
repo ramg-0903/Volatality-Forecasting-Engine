@@ -44,6 +44,11 @@ def backfilled(engine):
     return info
 
 
+def _all(engine, sql: str, **params):
+    with engine.connect() as conn:
+        return conn.execute(text(sql), params).all()
+
+
 def _scalar(engine, sql: str, **params):
     with engine.connect() as conn:
         return conn.execute(text(sql), params).scalar_one()
@@ -161,6 +166,29 @@ def test_rolling_series_is_populated_and_idempotent(engine, backfilled):
         m=cfg.min_outcomes,
     )
     assert bad == 0
+
+
+def test_backfill_outcomes_never_enter_a_live_series(engine, backfilled):
+    # Every rolling point is labelled with the source of the outcomes in it, and no point
+    # pools both: in-sample backfill errors can never be read as live accuracy.
+    resolve_outcomes(engine)
+    update_performance_metrics(engine)
+    sources = {r[0] for r in _all(engine, "SELECT DISTINCT source FROM performance_metrics")}
+    assert "backfill" in sources and sources <= {"live", "backfill"}
+    pooled = _scalar(
+        engine,
+        """
+        SELECT count(*) FROM performance_metrics m
+        WHERE m.n_outcomes > (
+            SELECT count(*) FROM prediction_outcomes o
+            JOIN predictions p ON p.prediction_id = o.prediction_id
+            WHERE p.model_name = m.model_name AND p.model_version = m.model_version
+              AND p.source = m.source
+              AND p.as_of_date BETWEEN m.window_start AND m.metric_date
+        )
+        """,
+    )
+    assert pooled == 0  # each point's count is covered by its own source's outcomes
 
 
 def test_early_as_of_date_resolves_nothing(engine, backfilled):

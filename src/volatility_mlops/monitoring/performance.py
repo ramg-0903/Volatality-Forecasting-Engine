@@ -12,8 +12,11 @@ Mincer-Zarnowitz slope/R-squared with the same functions used in validation
 (``metrics/metrics.py``). Points are emitted only for a *full* window with at least
 ``min_outcomes`` resolved predictions, so every point on the chart means the same thing.
 
-The series is kept per model version so it can be compared against that model's own
-validation baseline (Day 24) and two models are never pooled into one number.
+The series is kept per model version AND per prediction source, so it can be compared
+against that model's own validation baseline (Day 24) and nothing is ever pooled across
+models or sources. ``source='backfill'`` points are in-sample (the backfilled dates
+overlap the model's training data): they demonstrate the mechanism and must never be
+reported as live accuracy. Only ``source='live'`` points measure the model in production.
 
 Run once::
 
@@ -63,20 +66,23 @@ def load_performance_config(path: Path = PERFORMANCE_CONFIG_PATH) -> Performance
 
 
 def rolling_metrics(outcomes: pd.DataFrame, window_days: int, min_outcomes: int) -> pd.DataFrame:
-    """Rolling pooled error metrics per model version (pure, no I/O).
+    """Rolling pooled error metrics per model version and source (pure, no I/O).
 
     Args:
         outcomes: One row per resolved prediction with ``model_name``, ``model_version``,
-            ``as_of_date``, ``realized_vol``, and ``predicted_vol`` (annualized levels).
+            ``source`` (``live``/``backfill``), ``as_of_date``, ``realized_vol``, and
+            ``predicted_vol`` (annualized levels).
         window_days: Number of consecutive prediction dates pooled into each point.
         min_outcomes: Minimum resolved predictions a window needs to be reported.
 
     Returns:
-        One row per (model, metric_date) with ``window_days``, ``window_start``,
+        One row per (model, source, metric_date) with ``window_days``, ``window_start``,
         ``n_outcomes`` and the metric columns. Only full windows are reported.
     """
     rows: list[dict[str, Any]] = []
-    for (name, version), group in outcomes.groupby(["model_name", "model_version"]):
+    for (name, version, source), group in outcomes.groupby(
+        ["model_name", "model_version", "source"]
+    ):
         group = group.sort_values("as_of_date")
         dates = np.sort(group["as_of_date"].unique())
         as_of = group["as_of_date"].to_numpy()
@@ -96,6 +102,7 @@ def rolling_metrics(outcomes: pd.DataFrame, window_days: int, min_outcomes: int)
                     "metric_date": end_date,
                     "model_name": name,
                     "model_version": str(version),
+                    "source": source,
                     "window_days": window_days,
                     "window_start": start_date,
                     "n_outcomes": m.n,
@@ -112,6 +119,7 @@ def rolling_metrics(outcomes: pd.DataFrame, window_days: int, min_outcomes: int)
             "metric_date",
             "model_name",
             "model_version",
+            "source",
             "window_days",
             "window_start",
             "n_outcomes",
@@ -122,22 +130,23 @@ def rolling_metrics(outcomes: pd.DataFrame, window_days: int, min_outcomes: int)
 
 _SELECT_RESOLVED = text(
     """
-    SELECT p.model_name, p.model_version, p.as_of_date, p.predicted_vol, o.realized_vol
+    SELECT p.model_name, p.model_version, p.source, p.as_of_date, p.predicted_vol,
+           o.realized_vol
     FROM prediction_outcomes o
     JOIN predictions p ON p.prediction_id = o.prediction_id
-    ORDER BY p.model_name, p.model_version, p.as_of_date
+    ORDER BY p.model_name, p.model_version, p.source, p.as_of_date
     """
 )
 
 _UPSERT_METRICS = text(
     """
     INSERT INTO performance_metrics
-        (metric_date, model_name, model_version, window_days, window_start, n_outcomes,
-         mae, rmse, qlike, mz_slope, mz_r2)
+        (metric_date, model_name, model_version, source, window_days, window_start,
+         n_outcomes, mae, rmse, qlike, mz_slope, mz_r2)
     VALUES
-        (:metric_date, :model_name, :model_version, :window_days, :window_start, :n_outcomes,
-         :mae, :rmse, :qlike, :mz_slope, :mz_r2)
-    ON CONFLICT (metric_date, model_name, model_version) DO UPDATE SET
+        (:metric_date, :model_name, :model_version, :source, :window_days, :window_start,
+         :n_outcomes, :mae, :rmse, :qlike, :mz_slope, :mz_r2)
+    ON CONFLICT (metric_date, model_name, model_version, source) DO UPDATE SET
         window_days  = EXCLUDED.window_days,
         window_start = EXCLUDED.window_start,
         n_outcomes   = EXCLUDED.n_outcomes,
@@ -166,7 +175,7 @@ def update_performance_metrics(
     leave the table unchanged.
 
     Returns:
-        A summary: number of rows written and the latest point per model.
+        A summary: number of rows written and the latest point per model and source.
     """
     cfg = config or load_performance_config()
     resolved = pd.read_sql(_SELECT_RESOLVED, engine)
@@ -177,7 +186,10 @@ def update_performance_metrics(
 
     records = [
         {
-            **{k: r[k] for k in ("metric_date", "model_name", "model_version", "window_start")},
+            **{
+                k: r[k]
+                for k in ("metric_date", "model_name", "model_version", "source", "window_start")
+            },
             "window_days": int(r["window_days"]),
             "n_outcomes": int(r["n_outcomes"]),
             **{k: _nullable(r[k]) for k in METRIC_COLUMNS},
@@ -189,7 +201,7 @@ def update_performance_metrics(
 
     latest = (
         series.sort_values("metric_date")
-        .groupby(["model_name", "model_version"])
+        .groupby(["model_name", "model_version", "source"])
         .tail(1)
         .to_dict("records")
     )
@@ -203,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"performance: wrote {summary['rows_written']} rolling points.")
     for p in summary["latest"]:
         print(
-            f"  {p['model_name']} v{p['model_version']} @ {p['metric_date']}: "
+            f"  {p['model_name']} v{p['model_version']} [{p['source']}] @ {p['metric_date']}: "
             f"QLIKE {p['qlike']:.4f}  MAE {p['mae']:.4f}  MZ slope {p['mz_slope']:.3f}  "
             f"(n={p['n_outcomes']})"
         )

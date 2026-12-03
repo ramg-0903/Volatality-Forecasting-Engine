@@ -134,7 +134,7 @@ def log_calibration(calibration: DriftCalibration, run_id: str | None = None) ->
     _log(path, run_id)
 
 
-def _download(run_id: str, filename: str) -> str | None:
+def download_reference_artifact(run_id: str, filename: str) -> str | None:
     """Local path of an artifact under ``reference/``, or ``None`` if absent.
 
     Presence is checked by listing first: asking MLflow to download a missing artifact
@@ -175,8 +175,8 @@ def load_drift_baseline(
     if not run_id:
         raise ValueError("cannot load a drift baseline without the model's run_id")
 
-    ref_path = _download(run_id, REFERENCE_FILENAME)
-    cal_path = _download(run_id, CALIBRATION_FILENAME)
+    ref_path = download_reference_artifact(run_id, REFERENCE_FILENAME)
+    cal_path = download_reference_artifact(run_id, CALIBRATION_FILENAME)
     reference = pd.read_parquet(ref_path) if ref_path else None
     if reference is not None and PREDICTION_COLUMN not in reference.columns:
         reference = reference.assign(**{PREDICTION_COLUMN: predict(reference[feature_cols])})

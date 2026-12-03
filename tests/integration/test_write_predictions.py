@@ -1,19 +1,26 @@
 """Integration tests for the batch predictions writer (build-plan Day 19).
 
 Marked ``integration``: needs Postgres (features) and a Production model. The headline
-guarantees: predictions are version-stamped, re-running is idempotent, resolves_on is
-in the future, and a corrupt forecast is rejected rather than written.
+guarantees: predictions are version-stamped, re-running is idempotent and keeps each
+row's original ``created_at``, resolves_on is after the as-of date, a corrupt forecast is
+rejected rather than written, and an in-sample date cannot be written as ``live``.
 """
 
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from volatility_mlops.db.engine import get_engine
-from volatility_mlops.flows.daily import write_predictions
-from volatility_mlops.models.registry import get_production_info, load_production_model
+from volatility_mlops.flows.daily import upsert_prediction_frame, write_predictions
+from volatility_mlops.models.registry import (
+    get_production_info,
+    load_production_model,
+    model_train_end,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -86,3 +93,53 @@ def test_corrupt_forecast_is_rejected(engine, model_and_info):
     with pytest.raises(ValueError, match="non-finite or non-positive"):
         write_predictions(engine, _BadModel(), info)
     assert _count(engine, info["version"]) == before  # nothing was written
+
+
+def _live_rows(engine, version):
+    with engine.connect() as conn:
+        return conn.execute(
+            text(
+                "SELECT prediction_id, created_at, source FROM predictions "
+                "WHERE model_version = :v AND source = 'live' ORDER BY prediction_id"
+            ),
+            {"v": str(version)},
+        ).all()
+
+
+def test_rerun_keeps_the_original_created_at(engine, model_and_info):
+    # created_at is the audit trail: when the forecast was FIRST made. A re-run must not
+    # move it forward (it used to be reset to now() on every upsert).
+    model, info = model_and_info
+    write_predictions(engine, model, info)
+    first = _live_rows(engine, info["version"])
+    write_predictions(engine, model, info)
+    assert _live_rows(engine, info["version"]) == first
+
+
+def test_in_sample_date_cannot_be_written_as_live(engine, model_and_info):
+    model, info = model_and_info
+    train_end = model_train_end(info)
+    assert train_end is not None, "Production model lacks train_end; run make repair-train-end"
+    before = _count(engine, info["version"])
+    with pytest.raises(ValueError, match="in-sample"):
+        write_predictions(engine, model, info, as_of_date=train_end)
+    assert _count(engine, info["version"]) == before
+
+
+def test_an_existing_live_row_cannot_be_relabelled(engine, model_and_info):
+    # Re-writing a live prediction's key as "backfill" is rejected by the database
+    # trigger (migration 0005), and the whole batch rolls back.
+    model, info = model_and_info
+    write_predictions(engine, model, info)
+    row = _live_rows(engine, info["version"])[0]
+    with engine.connect() as conn:
+        key = conn.execute(
+            text("SELECT ticker, as_of_date FROM predictions WHERE prediction_id = :id"),
+            {"id": row.prediction_id},
+        ).one()
+    frame = pd.DataFrame(
+        {"ticker": [key.ticker], "trade_date": [key.as_of_date], "predicted_vol": [0.2]}
+    )
+    with pytest.raises(IntegrityError, match="immutable"):
+        upsert_prediction_frame(engine, frame, info, 21, source="backfill")
+    assert _live_rows(engine, info["version"])[0] == row  # unchanged

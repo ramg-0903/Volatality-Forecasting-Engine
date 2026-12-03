@@ -100,3 +100,5 @@ def test_registration_attaches_a_capped_reference_and_calibration():
     assert cal["monitored_columns"] == ["f1", "f2", PREDICTION_COLUMN]  # month excluded
     assert cal["train_start"] == str(dates[0])
     assert cal["train_end"] == str(dates[-1])
+    # The version is stamped with its training end, which gates live predictions.
+    assert get_production_info(TEST_MODEL)["tags"]["train_end"] == str(dates[-1])

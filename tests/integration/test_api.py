@@ -94,6 +94,8 @@ def test_history_returns_ordered_series(client, ticker_with_features):
     assert body["ticker"] == ticker_with_features
     dates = [r["as_of_date"] for r in body["history"]]
     assert dates == sorted(dates)  # oldest first
+    # Every record says whether it is a live forecast or an in-sample backfill.
+    assert all(r["source"] in {"live", "backfill"} for r in body["history"])
 
 
 def test_history_requires_ticker(client):
