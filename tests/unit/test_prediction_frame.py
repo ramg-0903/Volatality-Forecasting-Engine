@@ -44,3 +44,9 @@ def test_duplicate_key_is_rejected():
 
 def test_empty_frame_writes_nothing():
     assert upsert_prediction_frame(None, _frame([]), INFO, 21) == 0  # type: ignore[arg-type]
+
+
+def test_as_of_date_must_be_a_trading_day():
+    frame = _frame([0.2]).assign(trade_date=date(2025, 11, 27))  # Thanksgiving
+    with pytest.raises(ValueError, match="not NYSE trading days"):
+        upsert_prediction_frame(None, frame, INFO, 21)  # type: ignore[arg-type]

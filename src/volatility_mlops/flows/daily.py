@@ -12,7 +12,7 @@ Policies (section 9.1):
 * The **quality gate** raises on an error-severity failure, which halts the flow
   *before* any prediction is written -- never predict on data you do not trust.
 * All writes are idempotent upserts, so re-running a date overwrites rather than
-  appends. The ingestion window overlaps the previous few business days to pick up
+  appends. The ingestion window overlaps the previous few trading days to pick up
   late provider corrections.
 
 The resolve and rolling-metrics steps (Day 23) close the delayed-label loop: each run
@@ -56,6 +56,7 @@ from volatility_mlops.models.registry import get_production_info, load_productio
 from volatility_mlops.monitoring.performance import update_performance_metrics
 from volatility_mlops.monitoring.resolve import resolve_outcomes
 from volatility_mlops.quality.runner import run_quality_checks
+from volatility_mlops.trading_calendar import add_trading_days, is_trading_day
 
 # repo_root/src/volatility_mlops/flows/daily.py -> parents[3] == repo root
 FLOWS_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "flows.yml"
@@ -82,12 +83,6 @@ def load_flows_config(path: Path = FLOWS_CONFIG_PATH) -> FlowsConfig:
         retrain_cron=str(data.get("retrain_cron", "0 2 * * 6")),
         row_count_drop_tolerance=float(data.get("row_count_drop_tolerance", 0.02)),
     )
-
-
-def _busday_offset(d: date, n: int) -> date:
-    """Shift ``d`` by ``n`` business days (Mon-Fri). Approximates trading days."""
-    shifted = np.busday_offset(np.datetime64(d, "D"), n, roll="forward")
-    return shifted.astype("datetime64[D]").item()
 
 
 # --------------------------------------------------------------------------------------
@@ -136,7 +131,8 @@ def upsert_prediction_frame(
         frame: Columns ``ticker``, ``trade_date`` (the as-of date), and ``predicted_vol``
             (annualized vol level).
         info: Registry metadata; must contain non-empty ``name`` and ``version``.
-        horizon_days: Forecast horizon in business days (sets ``resolves_on``).
+        horizon_days: Forecast horizon in NYSE trading days; ``resolves_on`` is set to the
+            trading day ``horizon_days`` sessions after the as-of date.
         source: ``"live"`` or ``"backfill"``.
 
     Returns:
@@ -144,7 +140,8 @@ def upsert_prediction_frame(
 
     Raises:
         ValueError: On a missing stamp, an unknown source, a non-finite or non-positive
-            forecast, a duplicate key, or a maturity date not after the as-of date.
+            forecast, an as-of date that is not a trading day, a duplicate key, or a
+            maturity date not after the as-of date.
     """
     _require_stamp(info)
     if source not in PREDICTION_SOURCES:
@@ -158,7 +155,12 @@ def upsert_prediction_frame(
         bad = frame.loc[~good, "ticker"].tolist()
         raise ValueError(f"model produced non-finite or non-positive volatility for: {bad}")
 
-    df = frame.assign(resolves_on=[_busday_offset(d, horizon_days) for d in frame["trade_date"]])
+    # A forecast is made at a market close, so its as-of date must be a trading day.
+    off_calendar = sorted({d for d in frame["trade_date"] if not is_trading_day(d)})
+    if off_calendar:
+        raise ValueError(f"as-of dates are not NYSE trading days: {off_calendar}")
+
+    df = frame.assign(resolves_on=[add_trading_days(d, horizon_days) for d in frame["trade_date"]])
     if df.duplicated(subset=["ticker", "trade_date"]).any():
         raise ValueError("duplicate (ticker, as_of_date) in the prediction batch")
     if not (df["resolves_on"] > df["trade_date"]).all():
@@ -201,7 +203,7 @@ def write_predictions(
         model: A loaded model with ``predict`` returning annualized vol *levels*.
         info: Registry metadata; must contain non-empty ``name`` and ``version``.
         as_of_date: Upper bound on the feature date used per ticker; latest if omitted.
-        horizon_days: Forecast horizon in business days; from config if omitted.
+        horizon_days: Forecast horizon in trading days; from config if omitted.
 
     Returns:
         The number of prediction rows upserted.
@@ -294,7 +296,7 @@ def daily_inference(as_of_date: date | None = None, lookback_days: int | None = 
     config = load_flows_config()
     lookback = lookback_days if lookback_days is not None else config.ingest_lookback_days
     end = as_of_date or date.today()
-    start = _busday_offset(end, -lookback)
+    start = add_trading_days(end, -lookback)
 
     ingest_prices(start, end)
     ingest_macro_series(start, end)

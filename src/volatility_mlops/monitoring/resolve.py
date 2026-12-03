@@ -14,10 +14,13 @@ Each run:
 3. writes the per-prediction errors (absolute, squared, QLIKE) to ``prediction_outcomes``
    as an idempotent upsert on ``prediction_id``.
 
-The double maturity check matters: ``resolves_on`` is computed with a Mon-Fri business
-calendar, while ``target_available_on`` uses the real trading calendar (which skips
-market holidays). Around a holiday the two differ by a day; a prediction is resolved only
-once *both* say the answer is in.
+Why check maturity twice: ``resolves_on`` is set from the NYSE calendar
+(``trading_calendar.py``) when the prediction is *written*, so it can only know closures
+announced by then. ``target_available_on`` comes from the trading dates that actually
+occurred. If an unscheduled closure (e.g. a national day of mourning) is announced after a
+prediction was written, its ``resolves_on`` is one session early; requiring both dates to
+have passed means nothing is ever scored before its answer exists -- including on a
+historical ``--date`` rerun, where the frozen table already holds the answer.
 
 Run once::
 

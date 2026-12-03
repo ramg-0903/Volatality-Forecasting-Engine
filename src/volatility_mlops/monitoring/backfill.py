@@ -72,7 +72,7 @@ def backfill_predictions(
         model: A loaded model with ``predict`` returning annualized vol levels.
         info: Registry metadata of ``model`` (name, version, stage).
         n_days: How many of the latest labelled trading days to backfill.
-        horizon_days: Forecast horizon in business days (sets ``resolves_on``).
+        horizon_days: Forecast horizon in trading days (sets ``resolves_on``).
 
     Returns:
         The number of prediction rows upserted.
