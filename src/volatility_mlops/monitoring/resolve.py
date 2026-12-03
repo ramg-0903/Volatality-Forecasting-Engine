@@ -6,18 +6,31 @@ prediction can only be scored ("resolved") 21 trading days after it was made.
 
 Each run:
 
-1. selects predictions that are due (``resolves_on <= as_of``) and have no outcome yet;
+1. selects predictions that are due (``resolves_on <= as_of``) and either have no
+   outcome yet or have an *out-of-date* one (see below);
 2. joins each to the realized volatility for its ``(ticker, as_of_date)`` -- the stored
    training label ``features.target_fwd_rv_21``, so the truth is computed by exactly one
    formula (``features/target.py``) -- requiring that the label was observable by
    ``as_of`` (``target_available_on <= as_of``) and is not null;
-3. writes the per-prediction errors (absolute, squared, QLIKE) to ``prediction_outcomes``
-   as an idempotent upsert on ``prediction_id``.
+3. writes the scored forecast, the truth, and the per-prediction errors (absolute,
+   squared, QLIKE) to ``prediction_outcomes`` as an idempotent upsert on
+   ``prediction_id``.
 
-The double maturity check matters: ``resolves_on`` is computed with a Mon-Fri business
-calendar, while ``target_available_on`` uses the real trading calendar (which skips
-market holidays). Around a holiday the two differ by a day; a prediction is resolved only
-once *both* say the answer is in.
+Re-scoring: an outcome depends on two inputs that can change after it was written -- the
+forecast (a daily-flow re-run overwrites ``predicted_vol`` for the same model version)
+and the label (a feature rebuild after a provider price correction). Each outcome row
+stores both values it was computed from, so an outcome whose stored forecast or truth no
+longer matches the current one (beyond float noise) is selected and scored again.
+Unchanged outcomes are never rewritten, so a re-run with no changes writes nothing (and
+keeps ``resolved_at``).
+
+Why check maturity twice: ``resolves_on`` is set from the NYSE calendar
+(``trading_calendar.py``) when the prediction is *written*, so it can only know closures
+announced by then. ``target_available_on`` comes from the trading dates that actually
+occurred. If an unscheduled closure (e.g. a national day of mourning) is announced after a
+prediction was written, its ``resolves_on`` is one session early; requiring both dates to
+have passed means nothing is ever scored before its answer exists -- including on a
+historical ``--date`` rerun, where the frozen table already holds the answer.
 
 Run once::
 
@@ -50,7 +63,9 @@ _SELECT_MATURED = text(
       ON f.ticker = p.ticker AND f.trade_date = p.as_of_date
     LEFT JOIN prediction_outcomes o
       ON o.prediction_id = p.prediction_id
-    WHERE o.prediction_id IS NULL
+    WHERE (o.prediction_id IS NULL                                        -- never scored
+           OR abs(o.predicted_vol - p.predicted_vol) > :tol               -- forecast changed
+           OR abs(o.realized_vol - f.{TARGET_COLUMN}) > :tol)             -- label changed
       AND p.resolves_on <= :as_of
       AND f.target_available_on <= :as_of
       AND f.{TARGET_COLUMN} IS NOT NULL
@@ -58,13 +73,20 @@ _SELECT_MATURED = text(
     """
 )
 
+# Values pass through a Python float on the way to the outcome row, and ``numeric`` can
+# hold more digits than a float, so "changed" means "differs by more than float noise";
+# an exact comparison could flag the same row on every run. Vols are O(0.1-1), so 1e-12
+# is ~10,000x float precision and ~1e9x smaller than any real revision.
+_CHANGE_TOLERANCE = 1e-12
+
 _UPSERT_OUTCOMES = text(
     """
     INSERT INTO prediction_outcomes
-        (prediction_id, realized_vol, abs_error, sq_error, qlike)
+        (prediction_id, predicted_vol, realized_vol, abs_error, sq_error, qlike)
     VALUES
-        (:prediction_id, :realized_vol, :abs_error, :sq_error, :qlike)
+        (:prediction_id, :predicted_vol, :realized_vol, :abs_error, :sq_error, :qlike)
     ON CONFLICT (prediction_id) DO UPDATE SET
+        predicted_vol = EXCLUDED.predicted_vol,
         realized_vol = EXCLUDED.realized_vol,
         abs_error    = EXCLUDED.abs_error,
         sq_error     = EXCLUDED.sq_error,
@@ -104,7 +126,7 @@ def _nullable(value: float) -> float | None:
 
 
 def resolve_outcomes(engine: Engine, as_of_date: date | None = None) -> int:
-    """Score every due, unresolved prediction and upsert its outcome.
+    """Score every due prediction that is unscored or whose outcome is out of date.
 
     Args:
         engine: Application-database engine.
@@ -112,19 +134,20 @@ def resolve_outcomes(engine: Engine, as_of_date: date | None = None) -> int:
             was observable by then are scored. Defaults to today.
 
     Returns:
-        The number of outcomes written.
+        The number of outcomes written (new plus re-scored).
     """
     as_of = as_of_date or date.today()
-    due = pd.read_sql(_SELECT_MATURED, engine, params={"as_of": as_of})
+    due = pd.read_sql(_SELECT_MATURED, engine, params={"as_of": as_of, "tol": _CHANGE_TOLERANCE})
     if due.empty:
-        log.info("resolve %s: no matured, unresolved predictions", as_of)
+        log.info("resolve %s: no matured predictions to score or re-score", as_of)
         return 0
 
     errors = outcome_errors(due["realized_vol"], due["predicted_vol"])
-    scored = pd.concat([due[["prediction_id", "realized_vol"]], errors], axis=1)
+    scored = pd.concat([due[["prediction_id", "predicted_vol", "realized_vol"]], errors], axis=1)
     records = [
         {
             "prediction_id": int(r["prediction_id"]),
+            "predicted_vol": float(r["predicted_vol"]),
             "realized_vol": float(r["realized_vol"]),
             "abs_error": _nullable(r["abs_error"]),
             "sq_error": _nullable(r["sq_error"]),

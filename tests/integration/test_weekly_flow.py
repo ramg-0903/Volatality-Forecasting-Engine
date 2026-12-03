@@ -5,7 +5,8 @@ real flow under an ephemeral Prefect backend. The heavy, non-deterministic steps
 (hyperparameter search, per-fold evaluation, MLflow registration/promotion) are
 monkeypatched so the tests are fast and leave the registry untouched; what they verify
 is the flow WIRING: the gate decision drives promotion, and every run writes an
-auditable ``promotion_log`` row with its reason.
+auditable ``promotion_log`` row with its reason. Those rows (for a fake challenger) are
+undone by the session restore in ``conftest.py``.
 
 The promotion gate's own seven-criteria logic is covered separately in the unit tests.
 """

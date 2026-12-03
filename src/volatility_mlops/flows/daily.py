@@ -12,17 +12,17 @@ Policies (section 9.1):
 * The **quality gate** raises on an error-severity failure, which halts the flow
   *before* any prediction is written -- never predict on data you do not trust.
 * All writes are idempotent upserts, so re-running a date overwrites rather than
-  appends. The ingestion window overlaps the previous few business days to pick up
+  appends. The ingestion window overlaps the previous few trading days to pick up
   late provider corrections.
 
 The resolve and rolling-metrics steps (Day 23) close the delayed-label loop: each run
 scores the predictions made ~21 trading days earlier. Drift and alert wiring (the rest of
 section 9.1) is Day 24.
 
-``write_predictions`` carries strict validation: it refuses to write without a model
-version stamp, rejects any non-finite or non-positive forecast, and checks the
-horizon maturity date is in the future -- so a corrupt batch fails loudly instead of
-landing in the table.
+Every forecast goes through ``upsert_prediction_frame``, whose checks are listed there.
+A ``live`` forecast must be genuinely live: out of sample for the model AND made before
+its answer was known. So ``--date`` on a past date whose outcome is already in the data
+is refused -- use ``make backfill-predictions`` for those (in-sample demo rows).
 
 Run once::
 
@@ -33,6 +33,7 @@ Run once::
 from __future__ import annotations
 
 import argparse
+import logging
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -48,14 +49,23 @@ from sqlalchemy.engine import Engine
 from volatility_mlops.db.engine import get_engine
 from volatility_mlops.features.build import build_features
 from volatility_mlops.features.contract import load_feature_contract
+from volatility_mlops.features.target import HORIZON, TARGET_COLUMN
 from volatility_mlops.ingestion.macro import FredCsvProvider, ingest_macro, load_macro_series
 from volatility_mlops.ingestion.ohlcv import ingest_ohlcv
 from volatility_mlops.ingestion.providers import YFinanceProvider
 from volatility_mlops.ingestion.universe import load_universe, seed_dim_ticker
-from volatility_mlops.models.registry import get_production_info, load_production_model
+from volatility_mlops.models.registry import (
+    TRAIN_END_TAG,
+    get_production_info,
+    load_production_model,
+    model_train_end,
+)
 from volatility_mlops.monitoring.performance import update_performance_metrics
 from volatility_mlops.monitoring.resolve import resolve_outcomes
 from volatility_mlops.quality.runner import run_quality_checks
+from volatility_mlops.trading_calendar import add_trading_days, is_trading_day
+
+log = logging.getLogger(__name__)
 
 # repo_root/src/volatility_mlops/flows/daily.py -> parents[3] == repo root
 FLOWS_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "flows.yml"
@@ -66,7 +76,6 @@ class FlowsConfig:
     """Orchestration parameters from ``config/flows.yml`` (daily and weekly flows)."""
 
     ingest_lookback_days: int
-    prediction_horizon_days: int
     schedule_cron: str
     retrain_cron: str = "0 2 * * 6"
     row_count_drop_tolerance: float = 0.02
@@ -77,21 +86,14 @@ def load_flows_config(path: Path = FLOWS_CONFIG_PATH) -> FlowsConfig:
     data = yaml.safe_load(path.read_text())
     return FlowsConfig(
         ingest_lookback_days=int(data["ingest_lookback_days"]),
-        prediction_horizon_days=int(data["prediction_horizon_days"]),
         schedule_cron=str(data["schedule_cron"]),
         retrain_cron=str(data.get("retrain_cron", "0 2 * * 6")),
         row_count_drop_tolerance=float(data.get("row_count_drop_tolerance", 0.02)),
     )
 
 
-def _busday_offset(d: date, n: int) -> date:
-    """Shift ``d`` by ``n`` business days (Mon-Fri). Approximates trading days."""
-    shifted = np.busday_offset(np.datetime64(d, "D"), n, roll="forward")
-    return shifted.astype("datetime64[D]").item()
-
-
 # --------------------------------------------------------------------------------------
-# Batch inference writer (the one substantial new piece; kept a plain, testable fn).
+# Batch inference writer
 # --------------------------------------------------------------------------------------
 _UPSERT_PREDICTIONS = text(
     """
@@ -100,15 +102,20 @@ _UPSERT_PREDICTIONS = text(
          model_name, model_version, model_stage, resolves_on, source)
     VALUES
         (:ticker, :as_of, :horizon, :vol, :name, :version, :stage, :resolves, :source)
-    ON CONFLICT (ticker, as_of_date, model_version) DO UPDATE SET
+    ON CONFLICT (ticker, as_of_date, model_name, model_version, source) DO UPDATE SET
         predicted_vol = EXCLUDED.predicted_vol,
         model_stage   = EXCLUDED.model_stage,
         resolves_on   = EXCLUDED.resolves_on,
-        horizon_days  = EXCLUDED.horizon_days,
-        source        = EXCLUDED.source,
-        created_at    = now()
+        horizon_days  = EXCLUDED.horizon_days
     """
 )
+# source is part of the key, so a write can never relabel a row; created_at is not in the
+# SET list, so it keeps the time the forecast was first made. A live forecast is never
+# changed after it is issued (_require_live_unchanged), so for live rows the update can only
+# rewrite identical values.
+#
+# The horizon is not a parameter: a forecast is scored against the label, so it must
+# mature exactly when the label does -- HORIZON sessions after the as-of date.
 
 PREDICTION_SOURCES = ("live", "backfill")
 
@@ -119,11 +126,92 @@ def _require_stamp(info: dict[str, Any]) -> None:
         raise ValueError("Refusing to write predictions without a model name/version stamp.")
 
 
+def _require_out_of_sample(dates: list[date], info: dict[str, Any]) -> None:
+    """Refuse ``live`` forecasts whose as-of date overlaps the model's training data.
+
+    The model was fit on labels up to ``train_end``; the label of that row covers the
+    ``HORIZON`` sessions after it. A forecast made at the close of ``d`` targets the
+    sessions after ``d``, so it is out of sample only when ``d`` is at least ``HORIZON``
+    sessions after ``train_end``.
+    """
+    train_end = model_train_end(info)
+    if train_end is None:
+        raise ValueError(
+            f"model {info['name']} v{info['version']} has no {TRAIN_END_TAG!r} tag, so it "
+            "cannot be verified that its forecasts are out of sample; refusing a live write"
+        )
+    first_live = add_trading_days(train_end, HORIZON)
+    early = sorted({d for d in dates if d < first_live})
+    if early:
+        raise ValueError(
+            f"as-of dates {early[0]}..{early[-1]} overlap the training data of model "
+            f"v{info['version']} (labels through {train_end}, realized volatility seen "
+            f"through {first_live}); forecasts for them are in-sample and cannot be written "
+            "as 'live' -- use source='backfill' (make backfill-predictions)"
+        )
+
+
+def _require_answer_unknown(engine: Engine, frame: pd.DataFrame) -> None:
+    """Refuse ``live`` forecasts whose realized outcome is already in ``features``.
+
+    A forecast written after its answer exists is not a live forecast, whatever the
+    model's training span (e.g. ``--date`` rerun on an old, out-of-sample date).
+    """
+    with engine.connect() as conn:
+        known = conn.execute(
+            text(
+                f"SELECT ticker, trade_date FROM features "
+                f"WHERE trade_date = ANY(:dates) AND {TARGET_COLUMN} IS NOT NULL"
+            ),
+            {"dates": sorted(set(frame["trade_date"]))},
+        ).all()
+    clash = set(known) & set(zip(frame["ticker"], frame["trade_date"], strict=True))
+    if clash:
+        dates = sorted({d for _, d in clash})
+        raise ValueError(
+            f"the outcome of as-of dates {dates[0]}..{dates[-1]} is already known, so a "
+            "forecast for them is not live -- use source='backfill' (make backfill-predictions)"
+        )
+
+
+def _require_live_unchanged(engine: Engine, frame: pd.DataFrame, info: dict[str, Any]) -> None:
+    """Refuse to change a ``live`` forecast that was already issued.
+
+    A live forecast is a record of what the model said at the close of its as-of date; if
+    the features were corrected afterwards, rewriting it would make the stored forecast
+    one that was never actually made. Re-writing the same value (an identical re-run) is
+    allowed.
+    """
+    with engine.connect() as conn:
+        issued = conn.execute(
+            text(
+                "SELECT ticker, as_of_date, predicted_vol FROM predictions "
+                "WHERE source = 'live' AND model_name = :name AND model_version = :version "
+                "AND as_of_date = ANY(:dates)"
+            ),
+            {
+                "name": info["name"],
+                "version": str(info["version"]),
+                "dates": sorted(set(frame["trade_date"])),
+            },
+        ).all()
+    keys = zip(frame["ticker"], frame["trade_date"], strict=True)
+    new = dict(zip(keys, frame["predicted_vol"], strict=True))
+    # numeric round-trip noise only; a real change is many orders of magnitude larger
+    changed = sorted(
+        (t, d) for t, d, v in issued if (t, d) in new and abs(float(v) - new[(t, d)]) > 1e-12
+    )
+    if changed:
+        raise ValueError(
+            f"{len(changed)} live forecasts already issued would change (e.g. {changed[0]}); "
+            "a live forecast is never rewritten after it was made"
+        )
+
+
 def upsert_prediction_frame(
     engine: Engine,
     frame: pd.DataFrame,
     info: dict[str, Any],
-    horizon_days: int,
     source: str = "live",
 ) -> int:
     """Validate a batch of forecasts and upsert it into ``predictions``.
@@ -136,15 +224,19 @@ def upsert_prediction_frame(
         frame: Columns ``ticker``, ``trade_date`` (the as-of date), and ``predicted_vol``
             (annualized vol level).
         info: Registry metadata; must contain non-empty ``name`` and ``version``.
-        horizon_days: Forecast horizon in business days (sets ``resolves_on``).
-        source: ``"live"`` or ``"backfill"``.
+        source: ``"live"`` (out of sample for the model, written before its outcome was
+            known) or ``"backfill"`` (generated after the fact for past dates; in-sample).
+
+    ``resolves_on`` is the trading day ``HORIZON`` sessions after the as-of date.
 
     Returns:
         The number of rows upserted.
 
     Raises:
         ValueError: On a missing stamp, an unknown source, a non-finite or non-positive
-            forecast, a duplicate key, or a maturity date not after the as-of date.
+            forecast, an as-of date that is not a trading day, a duplicate key, or -- for
+            ``live`` -- an as-of date inside the model's training data, one whose outcome
+            is already known, or a change to a live forecast already issued.
     """
     _require_stamp(info)
     if source not in PREDICTION_SOURCES:
@@ -158,17 +250,26 @@ def upsert_prediction_frame(
         bad = frame.loc[~good, "ticker"].tolist()
         raise ValueError(f"model produced non-finite or non-positive volatility for: {bad}")
 
-    df = frame.assign(resolves_on=[_busday_offset(d, horizon_days) for d in frame["trade_date"]])
-    if df.duplicated(subset=["ticker", "trade_date"]).any():
+    # A forecast is made at a market close, so its as-of date must be a trading day.
+    dates = sorted(set(frame["trade_date"]))
+    off_calendar = [d for d in dates if not is_trading_day(d)]
+    if off_calendar:
+        raise ValueError(f"as-of dates are not NYSE trading days: {off_calendar}")
+    if frame.duplicated(subset=["ticker", "trade_date"]).any():
         raise ValueError("duplicate (ticker, as_of_date) in the prediction batch")
-    if not (df["resolves_on"] > df["trade_date"]).all():
-        raise ValueError("resolves_on must be strictly after the prediction date")
+    if source == "live":
+        _require_out_of_sample(dates, info)
+        _require_answer_unknown(engine, frame)
+        _require_live_unchanged(engine, frame, info)
+
+    resolves = {d: add_trading_days(d, HORIZON) for d in dates}
+    df = frame.assign(resolves_on=frame["trade_date"].map(resolves))
 
     records = [
         {
             "ticker": r["ticker"],
             "as_of": r["trade_date"],
-            "horizon": horizon_days,
+            "horizon": HORIZON,
             "vol": float(r["predicted_vol"]),
             "name": info["name"],
             "version": str(info["version"]),
@@ -188,51 +289,61 @@ def write_predictions(
     model: Any,
     info: dict[str, Any],
     as_of_date: date | None = None,
-    horizon_days: int | None = None,
 ) -> int:
-    """Forecast each ticker's latest feature row and upsert the predictions.
+    """Forecast every universe member on the latest feature date and upsert the predictions.
 
-    Strict validation: refuses to write without a model name+version stamp, rejects a
-    forecast that is non-finite or non-positive (vols must be > 0), requires every
-    maturity date to be in the future, and forbids duplicate keys in the batch.
+    The batch is made for ONE date: the latest ``trade_date`` in ``features`` (on or before
+    ``as_of_date`` if given). A member with no feature row on that date gets no forecast
+    and is named in a warning -- it is never silently given a forecast from an older row.
+
+    Written as ``source="live"`` through ``upsert_prediction_frame`` (all checks live there).
 
     Args:
         engine: Application-database engine.
         model: A loaded model with ``predict`` returning annualized vol *levels*.
         info: Registry metadata; must contain non-empty ``name`` and ``version``.
-        as_of_date: Upper bound on the feature date used per ticker; latest if omitted.
-        horizon_days: Forecast horizon in business days; from config if omitted.
+        as_of_date: Upper bound on the feature date; the latest date if omitted.
 
     Returns:
         The number of prediction rows upserted.
 
     Raises:
-        ValueError: On a missing stamp, a corrupt forecast, or a malformed batch.
+        ValueError: From ``upsert_prediction_frame`` (e.g. an in-sample or already-resolved
+            as-of date).
     """
-    _require_stamp(info)
-    horizon = (
-        horizon_days if horizon_days is not None else load_flows_config().prediction_horizon_days
-    )
-
     feature_cols = load_feature_contract().feature_names()
-    select_cols = ", ".join(["ticker", "trade_date", *feature_cols])
-    clause = "WHERE trade_date <= :as_of" if as_of_date is not None else ""
-    params = {"as_of": as_of_date} if as_of_date is not None else {}
-    query = text(
-        f"SELECT DISTINCT ON (ticker) {select_cols} FROM features {clause} "
-        f"ORDER BY ticker, trade_date DESC"
-    )
-    df = pd.read_sql(query, engine, params=params or None, parse_dates=["trade_date"])
-    if df.empty:
+    with engine.connect() as conn:
+        target = conn.execute(
+            text("SELECT max(trade_date) FROM features WHERE trade_date <= :as_of"),
+            {"as_of": as_of_date or date.max},
+        ).scalar_one()
+    if target is None:
         return 0
+    select_cols = ", ".join(["ticker", "trade_date", *feature_cols])
+    df = pd.read_sql(
+        text(f"SELECT {select_cols} FROM features WHERE trade_date = :d ORDER BY ticker"),
+        engine,
+        params={"d": target},
+        parse_dates=["trade_date"],
+    )
     df["trade_date"] = df["trade_date"].dt.date
 
+    expected = [m.ticker for m in load_universe().members]
+    missing = sorted(set(expected) - set(df["ticker"]))
+    if missing:
+        log.warning(
+            "no feature row on %s for %d of %d universe members, so no forecast for: %s",
+            target,
+            len(missing),
+            len(expected),
+            ", ".join(missing),
+        )
+    if df.empty:
+        return 0
+
     preds = np.asarray(model.predict(df[feature_cols]), dtype=float)
-    # --- strict validation: a corrupt forecast must never reach the table ---
-    if preds.shape[0] != len(df):
-        raise ValueError(f"forecast count {preds.shape[0]} != {len(df)} feature rows")
-    frame = df[["ticker", "trade_date"]].assign(predicted_vol=preds)
-    return upsert_prediction_frame(engine, frame, info, horizon, source="live")
+    frame = df[["ticker", "trade_date"]].assign(predicted_vol=preds)  # raises on a length mismatch
+    return upsert_prediction_frame(engine, frame, info, source="live")
 
 
 # --------------------------------------------------------------------------------------
@@ -285,7 +396,7 @@ def resolve_step(as_of_date: date) -> int:
 @task
 def performance_step() -> int:
     """Recompute the rolling error series from resolved outcomes."""
-    return int(update_performance_metrics(get_engine())["rows_written"])
+    return int(update_performance_metrics(get_engine())["points"])
 
 
 @flow(name="daily-inference")
@@ -294,7 +405,7 @@ def daily_inference(as_of_date: date | None = None, lookback_days: int | None = 
     config = load_flows_config()
     lookback = lookback_days if lookback_days is not None else config.ingest_lookback_days
     end = as_of_date or date.today()
-    start = _busday_offset(end, -lookback)
+    start = add_trading_days(end, -lookback)
 
     ingest_prices(start, end)
     ingest_macro_series(start, end)

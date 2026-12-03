@@ -1,0 +1,27 @@
+# NYSE trading calendar: closures no holiday rule can predict.
+#
+# The regular holidays (New Year's, MLK, Presidents, Good Friday, Memorial, Juneteenth,
+# Independence, Labor, Thanksgiving, Christmas) are rules in
+# src/volatility_mlops/trading_calendar.py. This file lists only the one-off closures.
+#
+# When NYSE announces a new unscheduled closure, add one entry here. The integration test
+# compares this calendar against the trading dates actually present in the data and fails
+# if they disagree, so a missing entry is caught.
+#
+# Early-close days (e.g. 1pm the day after Thanksgiving) are still trading days and are
+# NOT listed here.
+
+# The calendar has been verified against real trading dates from here on; asking it about
+# an earlier date raises instead of guessing (closures before this, e.g. 9/11, are not
+# listed).
+valid_from: 2010-01-01
+
+adhoc_closures:
+  - date: 2012-10-29
+    reason: Hurricane Sandy
+  - date: 2012-10-30
+    reason: Hurricane Sandy
+  - date: 2018-12-05
+    reason: National day of mourning for President George H.W. Bush
+  - date: 2025-01-09
+    reason: National day of mourning for President Jimmy Carter

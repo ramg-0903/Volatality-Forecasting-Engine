@@ -24,6 +24,7 @@ EXPECTED_TABLES = {
     "data_quality_results",
     "drift_reports",
     "promotion_log",
+    "performance_metrics",
     "schema_migrations",
 }
 

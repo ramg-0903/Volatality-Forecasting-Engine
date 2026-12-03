@@ -14,6 +14,7 @@ Run as a module to (re)register and promote the production model::
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -34,11 +35,17 @@ from volatility_mlops.models.baselines import TARGET
 from volatility_mlops.models.evaluate import load_labeled_panel
 from volatility_mlops.models.pipeline import build_pipeline
 from volatility_mlops.models.tracking import configure_mlflow, git_sha
-from volatility_mlops.monitoring.reference import log_reference_artifact
+from volatility_mlops.monitoring.reference import (
+    build_drift_baseline,
+    log_calibration,
+    log_reference_sample,
+)
 
 # repo_root/src/volatility_mlops/models/registry.py -> parents[3] == repo root
 MODEL_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "model.yml"
 _EXPERIMENT = "volatility-registry"
+# Model-version tag: last labelled training trade_date (ISO), see model_train_end().
+TRAIN_END_TAG = "train_end"
 
 
 @dataclass(frozen=True)
@@ -116,9 +123,13 @@ def register_pipeline(
         stage: Registry stage to transition the new version into. Defaults to
             ``"Production"`` (the manual Day-15 path); the weekly retrain flow passes
             ``"Staging"`` so the promotion gate decides whether it reaches Production.
-        reference_features: The model's training feature rows, snapshotted as the frozen
-            drift reference window (build-plan section 10.2) and attached to this run.
-            When omitted, no reference is logged (the drift monitor backfills on first use).
+        reference_features: The model's full labelled training panel. A capped sample of
+            it (the frozen drift reference, build-plan section 10.2) and the drift
+            thresholds calibrated on it are attached to this run, and its last
+            ``trade_date`` is stamped on the version as the ``train_end`` tag (see
+            :func:`model_train_end`). When omitted, none of this is recorded: the
+            drift monitor refuses such a version (``load_drift_baseline`` raises) and live
+            predictions are refused because there is no ``train_end``.
 
     Returns:
         The registered version number now in ``stage``.
@@ -128,17 +139,23 @@ def register_pipeline(
     predictions = np.exp(pipeline.predict(sample))
     signature = infer_signature(sample, predictions)
 
+    model = VolatilityModel(pipeline, feature_cols)
     mlflow.set_experiment(_EXPERIMENT)
     with mlflow.start_run(run_name=f"register-{model_name}"):
         mlflow.set_tag("git_sha", git_sha())
         mlflow.log_params(params)
         mlflow.log_dict({"features": feature_cols}, "feature_list.json")
         if reference_features is not None:
-            # Frozen drift reference: the distribution the model trained on.
-            log_reference_artifact(reference_features[["trade_date", *feature_cols]])
+            # Frozen drift baseline: a capped sample of the training distribution plus
+            # the thresholds learned from it (monitoring/reference.py).
+            reference, calibration = build_drift_baseline(
+                reference_features, feature_cols, lambda rows: model.predict(None, rows)
+            )
+            log_reference_sample(reference)
+            log_calibration(calibration)
         mlflow.pyfunc.log_model(
             artifact_path="model",
-            python_model=VolatilityModel(pipeline, feature_cols),
+            python_model=model,
             signature=signature,
             input_example=sample,
             registered_model_name=model_name,
@@ -148,13 +165,29 @@ def register_pipeline(
 
     client = MlflowClient()
     version = _latest_version(client, model_name)
+    # Tag before the stage change, so a version is never in its stage without its tags.
+    client.set_model_version_tag(model_name, version, "git_sha", git_sha())
+    if reference_features is not None:
+        train_end = pd.Timestamp(reference_features["trade_date"].max()).date()
+        client.set_model_version_tag(model_name, version, TRAIN_END_TAG, train_end.isoformat())
     # Archive existing versions only when taking over Production; a new Staging
     # candidate must not disturb the live Production model.
     client.transition_model_version_stage(
         model_name, version, stage, archive_existing_versions=(stage == "Production")
     )
-    client.set_model_version_tag(model_name, version, "git_sha", git_sha())
     return int(version)
+
+
+def model_train_end(info: dict[str, Any]) -> date | None:
+    """Last labelled ``trade_date`` the model version was trained on, or ``None``.
+
+    Read from the version's ``train_end`` tag (set at registration). The training label
+    of that row looks 21 trading days further ahead, so the model has seen realized
+    volatility up to ``train_end`` + 21 sessions: a forecast made before then overlaps
+    its own training data and is in-sample.
+    """
+    value = (info.get("tags") or {}).get(TRAIN_END_TAG)
+    return date.fromisoformat(value) if value else None
 
 
 def register_production_model(engine: Engine | None = None, model_name: str | None = None) -> int:

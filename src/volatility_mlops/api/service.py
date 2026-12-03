@@ -158,13 +158,19 @@ def prediction_history(engine: Engine, ticker: str, limit: int = 500) -> list[di
     columns are mostly ``null`` — that is expected, the label matures 21 trading days
     after each prediction.
 
+    Every record carries ``source``: ``live`` (forecast made on the day) or ``backfill``
+    (generated afterwards for past dates, which overlap the model's training data).
+    Backfill errors are in-sample and must not be presented as live accuracy, so a
+    consumer filters or labels on this field.
+
     Args:
         engine: Application database engine.
         ticker: Ticker to fetch (upper-cased by the route).
-        limit: Maximum rows, clamped to ``MAX_HISTORY_ROWS``.
+        limit: Maximum rows, clamped to ``MAX_HISTORY_ROWS``; the most RECENT rows are kept.
 
     Returns:
-        Oldest-first list of ``{as_of_date, predicted_vol, realized_vol, ...}`` records.
+        Oldest-first list of the latest ``limit`` records
+        ``{as_of_date, source, model_name, model_version, predicted_vol, realized_vol, ...}``.
 
     Raises:
         ApiError: 400 if the ticker is not in the universe.
@@ -173,15 +179,20 @@ def prediction_history(engine: Engine, ticker: str, limit: int = 500) -> list[di
         raise ApiError(400, "Unknown ticker.", {"ticker": ticker})
 
     limit = max(1, min(limit, MAX_HISTORY_ROWS))
+    # Take the newest `limit` rows (live forecasts are the most recent), then present them
+    # oldest-first; the full key makes the order within a date deterministic.
     query = text(
         """
-        SELECT p.as_of_date, p.predicted_vol, p.model_version, p.horizon_days,
-               p.resolves_on, o.realized_vol, o.abs_error, o.qlike
-        FROM predictions p
-        LEFT JOIN prediction_outcomes o USING (prediction_id)
-        WHERE p.ticker = :ticker
-        ORDER BY p.as_of_date
-        LIMIT :limit
+        SELECT * FROM (
+            SELECT p.as_of_date, p.source, p.predicted_vol, p.model_name, p.model_version,
+                   p.horizon_days, p.resolves_on, o.realized_vol, o.abs_error, o.qlike
+            FROM predictions p
+            LEFT JOIN prediction_outcomes o USING (prediction_id)
+            WHERE p.ticker = :ticker
+            ORDER BY p.as_of_date DESC, p.model_name, p.model_version, p.source
+            LIMIT :limit
+        ) latest
+        ORDER BY as_of_date, model_name, model_version, source
         """
     )
     df = pd.read_sql(
@@ -193,7 +204,9 @@ def prediction_history(engine: Engine, ticker: str, limit: int = 500) -> list[di
     return [
         {
             "as_of_date": r["as_of_date"].date().isoformat() if pd.notna(r["as_of_date"]) else None,
+            "source": r["source"],
             "predicted_vol": _num(r["predicted_vol"]),
+            "model_name": r["model_name"],
             "model_version": r["model_version"],
             "horizon_days": int(r["horizon_days"]),
             "resolves_on": r["resolves_on"].date().isoformat()

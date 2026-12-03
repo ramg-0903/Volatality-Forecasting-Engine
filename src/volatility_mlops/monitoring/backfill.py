@@ -33,7 +33,7 @@ from sqlalchemy.engine import Engine
 from volatility_mlops.db.engine import get_engine
 from volatility_mlops.features.contract import load_feature_contract
 from volatility_mlops.features.target import TARGET_COLUMN
-from volatility_mlops.flows.daily import load_flows_config, upsert_prediction_frame
+from volatility_mlops.flows.daily import upsert_prediction_frame
 from volatility_mlops.models.registry import get_production_info, load_production_model
 from volatility_mlops.monitoring.performance import load_performance_config
 
@@ -62,9 +62,7 @@ def load_backfill_features(engine: Engine, feature_cols: list[str], n_days: int)
     return df
 
 
-def backfill_predictions(
-    engine: Engine, model: Any, info: dict[str, Any], n_days: int, horizon_days: int
-) -> int:
+def backfill_predictions(engine: Engine, model: Any, info: dict[str, Any], n_days: int) -> int:
     """Forecast past labelled dates with ``model`` and upsert them as backfill rows.
 
     Args:
@@ -72,7 +70,6 @@ def backfill_predictions(
         model: A loaded model with ``predict`` returning annualized vol levels.
         info: Registry metadata of ``model`` (name, version, stage).
         n_days: How many of the latest labelled trading days to backfill.
-        horizon_days: Forecast horizon in business days (sets ``resolves_on``).
 
     Returns:
         The number of prediction rows upserted.
@@ -82,10 +79,8 @@ def backfill_predictions(
     if df.empty:
         return 0
     preds = np.asarray(model.predict(df[feature_cols]), dtype=float)
-    if preds.shape[0] != len(df):
-        raise ValueError(f"forecast count {preds.shape[0]} != {len(df)} feature rows")
-    frame = df[["ticker", "trade_date"]].assign(predicted_vol=preds)
-    return upsert_prediction_frame(engine, frame, info, horizon_days, source="backfill")
+    frame = df[["ticker", "trade_date"]].assign(predicted_vol=preds)  # raises on a length mismatch
+    return upsert_prediction_frame(engine, frame, info, source="backfill")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -99,13 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     if not info:
         raise RuntimeError("No Production model in the registry; run `make register` first.")
     n_days = args.days or load_performance_config().backfill_days
-    n = backfill_predictions(
-        get_engine(),
-        load_production_model(),
-        info,
-        n_days=n_days,
-        horizon_days=load_flows_config().prediction_horizon_days,
-    )
+    n = backfill_predictions(get_engine(), load_production_model(), info, n_days=n_days)
     print(f"backfilled {n} predictions over the latest {n_days} labelled trading days.")
     return 0
 
