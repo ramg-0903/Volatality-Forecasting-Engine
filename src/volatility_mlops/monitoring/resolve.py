@@ -73,11 +73,13 @@ _SELECT_MATURED = text(
     """
 )
 
-# Values pass through a Python float on the way to the outcome row, and ``numeric`` can
-# hold more digits than a float, so "changed" means "differs by more than float noise";
-# an exact comparison could flag the same row on every run. Vols are O(0.1-1), so 1e-12
-# is ~10,000x float precision and ~1e9x smaller than any real revision.
-_CHANGE_TOLERANCE = 1e-12
+# "Changed" means "differs by more than noise", in annualized vol units. Two kinds of
+# noise: values pass through a Python float and ``numeric`` holds more digits (an exact
+# comparison would flag the same row every run), and a dividend re-adjustment re-rounds
+# the stored prices, moving ~every label of that ticker by ~1e-8 (up to ~6e-7 measured)
+# -- re-scoring all of them each ex-dividend day would be churn, not information. Vols
+# are O(0.1-1): 1e-6 is a ten-thousandth of a vol point, far below any real revision.
+CHANGE_TOLERANCE = 1e-6
 
 _UPSERT_OUTCOMES = text(
     """
@@ -137,7 +139,7 @@ def resolve_outcomes(engine: Engine, as_of_date: date | None = None) -> int:
         The number of outcomes written (new plus re-scored).
     """
     as_of = as_of_date or date.today()
-    due = pd.read_sql(_SELECT_MATURED, engine, params={"as_of": as_of, "tol": _CHANGE_TOLERANCE})
+    due = pd.read_sql(_SELECT_MATURED, engine, params={"as_of": as_of, "tol": CHANGE_TOLERANCE})
     if due.empty:
         log.info("resolve %s: no matured predictions to score or re-score", as_of)
         return 0

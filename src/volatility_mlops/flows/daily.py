@@ -107,17 +107,24 @@ _UPSERT_PREDICTIONS = text(
         model_stage   = EXCLUDED.model_stage,
         resolves_on   = EXCLUDED.resolves_on,
         horizon_days  = EXCLUDED.horizon_days
+    -- an issued live forecast is a record: a re-run never rewrites it (not even by
+    -- rounding noise); only backfill rows are recomputed
+    WHERE predictions.source = 'backfill'
     """
 )
 # source is part of the key, so a write can never relabel a row; created_at is not in the
-# SET list, so it keeps the time the forecast was first made. A live forecast is never
-# changed after it is issued (_require_live_unchanged), so for live rows the update can only
-# rewrite identical values.
+# SET list, so it keeps the time the forecast was first made. A live row is never updated
+# at all (the WHERE above), and _require_live_unchanged refuses a re-run whose forecast
+# differs materially, so a changed forecast is reported instead of silently dropped.
 #
 # The horizon is not a parameter: a forecast is scored against the label, so it must
 # mature exactly when the label does -- HORIZON sessions after the as-of date.
 
 PREDICTION_SOURCES = ("live", "backfill")
+
+#: A re-computed live forecast within this relative distance of the issued one is the same
+#: forecast (rounding noise, e.g. after a price re-adjustment); beyond it, it is refused.
+LIVE_RERUN_TOLERANCE = 1e-6
 
 
 def _require_stamp(info: dict[str, Any]) -> None:
@@ -180,7 +187,9 @@ def _require_live_unchanged(engine: Engine, frame: pd.DataFrame, info: dict[str,
     A live forecast is a record of what the model said at the close of its as-of date; if
     the features were corrected afterwards, rewriting it would make the stored forecast
     one that was never actually made. Re-writing the same value (an identical re-run) is
-    allowed.
+    allowed, and so is a change below ``LIVE_RERUN_TOLERANCE`` (relative): re-adjusted
+    prices are re-rounded, which moves features -- and so a re-computed forecast -- in the
+    8th digit. Either way the stored value is kept.
     """
     with engine.connect() as conn:
         issued = conn.execute(
@@ -197,9 +206,10 @@ def _require_live_unchanged(engine: Engine, frame: pd.DataFrame, info: dict[str,
         ).all()
     keys = zip(frame["ticker"], frame["trade_date"], strict=True)
     new = dict(zip(keys, frame["predicted_vol"], strict=True))
-    # numeric round-trip noise only; a real change is many orders of magnitude larger
     changed = sorted(
-        (t, d) for t, d, v in issued if (t, d) in new and abs(float(v) - new[(t, d)]) > 1e-12
+        (t, d)
+        for t, d, v in issued
+        if (t, d) in new and abs(new[(t, d)] / float(v) - 1.0) > LIVE_RERUN_TOLERANCE
     )
     if changed:
         raise ValueError(
@@ -355,7 +365,16 @@ def ingest_prices(start: date, end: date) -> int:
     engine = get_engine()
     universe = load_universe()
     seed_dim_ticker(engine, universe)
-    return ingest_ohlcv(engine, YFinanceProvider(), universe.all_tickers(), start, end).rows_written
+    # history_start: a ticker the provider re-adjusted (dividend/split) is re-fetched in
+    # full, so its stored history stays on one price scale (see ingestion/ohlcv.py).
+    return ingest_ohlcv(
+        engine,
+        YFinanceProvider(),
+        universe.all_tickers(),
+        start,
+        end,
+        history_start=universe.history_start,
+    ).rows_written
 
 
 @task(retries=3, retry_delay_seconds=[5, 15, 45])

@@ -21,7 +21,7 @@ from volatility_mlops.monitoring.performance import (
     load_performance_config,
     update_performance_metrics,
 )
-from volatility_mlops.monitoring.resolve import resolve_outcomes
+from volatility_mlops.monitoring.resolve import CHANGE_TOLERANCE, resolve_outcomes
 
 pytestmark = pytest.mark.integration
 
@@ -231,6 +231,20 @@ def test_a_corrected_label_is_rescored(engine, scored_backfill):
     assert resolve_outcomes(engine) == 0
 
 
+def test_a_label_moved_by_rounding_noise_is_not_rescored(engine, scored_backfill):
+    # A dividend re-adjustment re-rounds stored prices and moves labels by ~1e-8: the
+    # same truth, so the outcome must not be rewritten (that would churn every dividend).
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                f"UPDATE features SET {TARGET_COLUMN} = {TARGET_COLUMN} * (1 + 1e-8) "
+                "WHERE ticker = :t AND trade_date = :d"
+            ),
+            {"t": scored_backfill.ticker, "d": scored_backfill.as_of_date},
+        )
+    assert resolve_outcomes(engine) == 0
+
+
 def test_unchanged_outcomes_are_not_rewritten(engine, backfilled):
     resolve_outcomes(engine)
     stamp = "SELECT count(*), max(resolved_at) FROM prediction_outcomes"
@@ -256,13 +270,13 @@ def test_matured_predictions_resolve_against_the_stored_label(engine, backfilled
     assert unresolved == 0
     mismatches = _scalar(
         engine,
-        """
+        f"""
         SELECT count(*) FROM prediction_outcomes o
         JOIN predictions p ON p.prediction_id = o.prediction_id
         JOIN features f ON f.ticker = p.ticker AND f.trade_date = p.as_of_date
-        WHERE abs(o.realized_vol - f.target_fwd_rv_21) > 1e-12
-           OR abs(o.abs_error - abs(o.realized_vol - p.predicted_vol)) > 1e-12
-           OR abs(o.predicted_vol - p.predicted_vol) > 1e-12
+        WHERE abs(o.realized_vol - f.target_fwd_rv_21) > {CHANGE_TOLERANCE}
+           OR abs(o.abs_error - abs(o.realized_vol - p.predicted_vol)) > {CHANGE_TOLERANCE}
+           OR abs(o.predicted_vol - p.predicted_vol) > {CHANGE_TOLERANCE}
         """,
     )
     assert mismatches == 0  # truth is the label, forecast is the prediction, errors match
