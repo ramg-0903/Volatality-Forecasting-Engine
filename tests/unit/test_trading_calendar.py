@@ -94,6 +94,22 @@ def test_dates_before_the_verified_range_are_refused():
         is_trading_day(date(2001, 9, 11))
 
 
+def test_an_offset_that_walks_out_of_range_is_refused():
+    # The input is in range but the result is not: the count of sessions before
+    # valid_from (2010-01-01) cannot be trusted, so it must not be returned.
+    with pytest.raises(ValueError, match="verified range"):
+        add_trading_days(date(2010, 1, 6), -10)
+    with pytest.raises(ValueError, match="rules end"):
+        add_trading_days(date(2100, 12, 28), 21)
+
+
+def test_a_range_ending_past_the_rules_is_refused():
+    with pytest.raises(ValueError, match="rules end"):
+        trading_days(date(2100, 12, 1), date(2101, 1, 31))
+    with pytest.raises(ValueError, match="rules end"):
+        closures(date(2100, 12, 1), date(2101, 1, 31))
+
+
 def test_adhoc_closures_are_well_formed():
     entries = yaml.safe_load(CALENDAR_CONFIG_PATH.read_text())["adhoc_closures"]
     regular = set(_NYSEHolidayRules().holidays("2010-01-01", "2100-12-31").date)

@@ -84,15 +84,19 @@ def _calendar() -> tuple[date, pd.DatetimeIndex, CustomBusinessDay]:
 
 
 def _check_range(d: date) -> pd.Timestamp:
+    """Refuse a date outside ``[valid_from, _RULES_END]``, where closures are not known."""
     valid_from, _, _ = _calendar()
     if d < valid_from:
         raise ValueError(f"{d} is before the calendar's verified range (valid_from {valid_from})")
+    if d > _RULES_END:
+        raise ValueError(f"{d} is after the calendar's holiday rules end ({_RULES_END})")
     return pd.Timestamp(d)
 
 
 def closures(start: date, end: date) -> list[date]:
     """Weekday closures (regular holidays + unscheduled) in ``[start, end]``."""
     _check_range(start)
+    _check_range(end)
     _, all_closures, _ = _calendar()
     window = all_closures[
         (all_closures >= pd.Timestamp(start)) & (all_closures <= pd.Timestamp(end))
@@ -110,6 +114,7 @@ def is_trading_day(d: date) -> bool:
 def trading_days(start: date, end: date) -> list[date]:
     """All trading days in ``[start, end]`` (inclusive), in order."""
     _check_range(start)
+    _check_range(end)
     _, _, session = _calendar()
     return [ts.date() for ts in pd.date_range(start, end, freq=session)]
 
@@ -121,9 +126,14 @@ def add_trading_days(d: date, n: int) -> date:
     which a 21-day-ahead forecast made at the close of ``t`` can be scored. If ``d`` is
     not itself a trading day, the first step lands on the nearest session in the
     direction of travel; ``n == 0`` rolls a non-trading ``d`` forward to the next session.
+
+    Raises:
+        ValueError: If ``d`` or the result falls outside the calendar's range (e.g. a long
+            negative offset that walks back past ``valid_from``, where the closure list
+            is not verified, so the count would silently be wrong).
     """
     ts = _check_range(d)
     _, _, session = _calendar()
-    if n == 0:
-        return session.rollforward(ts).date()
-    return (ts + n * session).date()
+    result = session.rollforward(ts).date() if n == 0 else (ts + n * session).date()
+    _check_range(result)
+    return result

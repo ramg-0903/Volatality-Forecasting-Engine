@@ -3,10 +3,14 @@
 Marked ``integration``: needs Postgres (features) and a Production model. The headline
 guarantees: predictions are version-stamped, re-running is idempotent and keeps each
 row's original ``created_at``, resolves_on is after the as-of date, a corrupt forecast is
-rejected rather than written, and an in-sample date cannot be written as ``live``.
+rejected rather than written, an in-sample date cannot be written as ``live``, a forecast
+is keyed by model name as well as version, and a ticker missing from the latest date is
+reported rather than given a forecast from an older row.
 """
 
 from __future__ import annotations
+
+import logging
 
 import numpy as np
 import pandas as pd
@@ -16,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 
 from volatility_mlops.db.engine import get_engine
 from volatility_mlops.flows.daily import upsert_prediction_frame, write_predictions
+from volatility_mlops.ingestion.universe import load_universe
 from volatility_mlops.models.registry import (
     get_production_info,
     load_production_model,
@@ -143,3 +148,74 @@ def test_an_existing_live_row_cannot_be_relabelled(engine, model_and_info):
     with pytest.raises(IntegrityError, match="immutable"):
         upsert_prediction_frame(engine, frame, info, 21, source="backfill")
     assert _live_rows(engine, info["version"])[0] == row  # unchanged
+
+
+def test_same_version_of_two_different_models_does_not_collide(engine, model_and_info):
+    # Two model names that both reach "version 1" must keep separate rows (the old key
+    # omitted model_name, so the second write overwrote the first).
+    model, info = model_and_info
+    write_predictions(engine, model, info)
+    with engine.connect() as conn:
+        key = conn.execute(
+            text(
+                "SELECT ticker, as_of_date, predicted_vol FROM predictions "
+                "WHERE model_name = :m AND model_version = :v AND source = 'live' LIMIT 1"
+            ),
+            {"m": info["name"], "v": str(info["version"])},
+        ).one()
+    other = {**info, "name": "collision-test-model"}
+    frame = pd.DataFrame(
+        {"ticker": [key.ticker], "trade_date": [key.as_of_date], "predicted_vol": [0.123]}
+    )
+    try:
+        upsert_prediction_frame(engine, frame, other, 21, source="backfill")
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT model_name, predicted_vol FROM predictions "
+                    "WHERE ticker = :t AND as_of_date = :d AND model_version = :v"
+                ),
+                {"t": key.ticker, "d": key.as_of_date, "v": str(info["version"])},
+            ).all()
+        by_name = {r.model_name: float(r.predicted_vol) for r in rows}
+        assert by_name[info["name"]] == pytest.approx(float(key.predicted_vol))  # untouched
+        assert by_name["collision-test-model"] == pytest.approx(0.123)
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM predictions WHERE model_name = 'collision-test-model'"))
+
+
+def test_a_ticker_missing_on_the_latest_date_is_reported_not_backfilled(
+    engine, model_and_info, caplog
+):
+    # Remove one real ticker's row on the latest date (restored afterwards). The old
+    # query (DISTINCT ON ticker) silently forecast that ticker from its previous row;
+    # now it gets no forecast, is named in a warning, and the others are still written.
+    model, info = model_and_info
+    with engine.connect() as conn:
+        latest = conn.execute(text("SELECT max(trade_date) FROM features")).scalar_one()
+    ticker = load_universe().members[0].ticker
+    saved = pd.read_sql(
+        text("SELECT * FROM features WHERE ticker = :t AND trade_date = :d"),
+        engine,
+        params={"t": ticker, "d": latest},
+    )
+    assert len(saved) == 1
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text("DELETE FROM features WHERE ticker = :t AND trade_date = :d"),
+                {"t": ticker, "d": latest},
+            )
+        with caplog.at_level(logging.WARNING, logger="volatility_mlops.flows.daily"):
+            n = write_predictions(engine, model, info)
+        assert n == len(load_universe().members) - 1
+        assert ticker in caplog.text and str(latest) in caplog.text
+    finally:
+        saved.to_sql("features", engine, if_exists="append", index=False)
+    with engine.connect() as conn:
+        restored = conn.execute(
+            text("SELECT count(*) FROM features WHERE ticker = :t AND trade_date = :d"),
+            {"t": ticker, "d": latest},
+        ).scalar_one()
+    assert restored == 1

@@ -39,6 +39,7 @@ Run once::
 from __future__ import annotations
 
 import argparse
+import logging
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -68,6 +69,8 @@ from volatility_mlops.monitoring.performance import update_performance_metrics
 from volatility_mlops.monitoring.resolve import resolve_outcomes
 from volatility_mlops.quality.runner import run_quality_checks
 from volatility_mlops.trading_calendar import add_trading_days, is_trading_day
+
+log = logging.getLogger(__name__)
 
 # repo_root/src/volatility_mlops/flows/daily.py -> parents[3] == repo root
 FLOWS_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "flows.yml"
@@ -106,7 +109,7 @@ _UPSERT_PREDICTIONS = text(
          model_name, model_version, model_stage, resolves_on, source)
     VALUES
         (:ticker, :as_of, :horizon, :vol, :name, :version, :stage, :resolves, :source)
-    ON CONFLICT (ticker, as_of_date, model_version) DO UPDATE SET
+    ON CONFLICT (ticker, as_of_date, model_name, model_version) DO UPDATE SET
         predicted_vol = EXCLUDED.predicted_vol,
         model_stage   = EXCLUDED.model_stage,
         resolves_on   = EXCLUDED.resolves_on,
@@ -237,7 +240,11 @@ def write_predictions(
     as_of_date: date | None = None,
     horizon_days: int | None = None,
 ) -> int:
-    """Forecast each ticker's latest feature row and upsert the predictions.
+    """Forecast every universe member on the latest feature date and upsert the predictions.
+
+    The batch is made for ONE date: the latest ``trade_date`` in ``features`` (on or before
+    ``as_of_date`` if given). A member with no feature row on that date gets no forecast
+    and is named in a warning -- it is never silently given a forecast from an older row.
 
     Written as ``source="live"`` through ``upsert_prediction_frame``, which refuses a
     missing name+version stamp, a non-finite or non-positive forecast, a maturity date
@@ -248,7 +255,7 @@ def write_predictions(
         engine: Application-database engine.
         model: A loaded model with ``predict`` returning annualized vol *levels*.
         info: Registry metadata; must contain non-empty ``name`` and ``version``.
-        as_of_date: Upper bound on the feature date used per ticker; latest if omitted.
+        as_of_date: Upper bound on the feature date; the latest date if omitted.
         horizon_days: Forecast horizon in trading days; from config if omitted.
 
     Returns:
@@ -264,17 +271,34 @@ def write_predictions(
     )
 
     feature_cols = load_feature_contract().feature_names()
+    with engine.connect() as conn:
+        target = conn.execute(
+            text("SELECT max(trade_date) FROM features WHERE trade_date <= :as_of"),
+            {"as_of": as_of_date or date.max},
+        ).scalar_one()
+    if target is None:
+        return 0
     select_cols = ", ".join(["ticker", "trade_date", *feature_cols])
-    clause = "WHERE trade_date <= :as_of" if as_of_date is not None else ""
-    params = {"as_of": as_of_date} if as_of_date is not None else {}
-    query = text(
-        f"SELECT DISTINCT ON (ticker) {select_cols} FROM features {clause} "
-        f"ORDER BY ticker, trade_date DESC"
+    df = pd.read_sql(
+        text(f"SELECT {select_cols} FROM features WHERE trade_date = :d ORDER BY ticker"),
+        engine,
+        params={"d": target},
+        parse_dates=["trade_date"],
     )
-    df = pd.read_sql(query, engine, params=params or None, parse_dates=["trade_date"])
+    df["trade_date"] = df["trade_date"].dt.date
+
+    expected = [m.ticker for m in load_universe().members]
+    missing = sorted(set(expected) - set(df["ticker"]))
+    if missing:
+        log.warning(
+            "no feature row on %s for %d of %d universe members, so no forecast for: %s",
+            target,
+            len(missing),
+            len(expected),
+            ", ".join(missing),
+        )
     if df.empty:
         return 0
-    df["trade_date"] = df["trade_date"].dt.date
 
     preds = np.asarray(model.predict(df[feature_cols]), dtype=float)
     # --- strict validation: a corrupt forecast must never reach the table ---
