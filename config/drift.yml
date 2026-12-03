@@ -1,22 +1,44 @@
 # Drift-monitoring config (build-plan section 10.2 / 10.4).
 #
-# Drift is measured as Population Stability Index (PSI) between the model's FROZEN
-# training reference window and a trailing current window. PSI rule of thumb:
-#   < 0.10  no meaningful shift
-#   0.10 - 0.25  moderate shift (warning)
-#   > 0.25  large shift (alert)
+# Each run compares a trailing current window against the Production model's FROZEN
+# training reference with two statistics per monitored column:
 #
-# These bands are deliberate starting points; the README notes they must be
-# recalibrated against real history (section 10.4). Sustained-days alerting lives in
-# Day 24, not here -- this config only drives the per-run verdict.
+#   * PSI (Population Stability Index) -- only for columns where it carries signal.
+#     For slow or market-wide columns (126-day vol, VIX, rates) a 21-day window is one
+#     snapshot of a persistent regime, so PSI is huge even in normal history (median
+#     7-11) and says "different" every time. Calibration measures each column's PSI on
+#     historical windows and keeps PSI only where the normal median is below
+#     `psi_saturation_median`.
+#   * Out-of-training-range share -- for EVERY monitored column: the fraction of current
+#     values outside the [range_quantile_low, range_quantile_high] band of the training
+#     reference. This is the risk that matters for a tree model, which cannot
+#     extrapolate beyond the values it was trained on.
+#
+# Thresholds are NOT fixed numbers: they are learned per column from
+# `calibration_windows` random historical 21-day windows (spec 10.4: "calibrate against
+# your own historical data"), jointly, so that across normal history only
+# `warning_false_alarm_rate` of windows trip ANY column at warning level and
+# `alert_false_alarm_rate` at alert level. They are stored with each model's reference.
+# Sustained-days alerting lives in Day 24, not here.
 
 current_window_days: 21        # trailing trading days compared against the reference
 min_observations: 30           # a current window thinner than this is reported, not scored
-
-psi_warning: 0.10              # per-feature PSI: warning band
-psi_alert: 0.25                # per-feature PSI: alert band
-
-share_drifting_warning: 0.25   # fraction of features at/over psi_warning -> broad-drift warning
-share_drifting_alert: 0.50     # fraction of features at/over psi_warning -> broad-drift alert
-
 psi_bins: 10                   # reference quantile bins (deciles) for the PSI histogram
+
+exclude_groups: [calendar]     # dow/month: a 21-day window covers 1-2 of 12 months -> always "drifts"
+
+calibration_windows: 1000      # historical 21-day windows used to learn normal behaviour
+calibration_seed: 0            # windows are drawn deterministically
+psi_saturation_median: 0.6     # columns whose normal-history median PSI exceeds this are range-checked only
+range_quantile_low: 0.005      # the "training range" of a column: its 0.5th..99.5th percentile
+range_quantile_high: 0.995
+
+warning_false_alarm_rate: 0.10 # share of normal historical windows allowed to raise a warning
+alert_false_alarm_rate: 0.02   # share of normal historical windows allowed to raise an alert
+
+share_drifting_alert: 0.50     # broad drift floor: alert when at least this share of monitored columns
+                               # is at warning level. Calibration raises it if correlated columns
+                               # reach this share in more than alert_false_alarm_rate/2 of normal windows.
+
+max_staleness_days: 3          # current window ending more trading days than this before the
+                               # report date -> verdict "stale" (the data is not current)

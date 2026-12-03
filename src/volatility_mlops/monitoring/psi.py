@@ -1,13 +1,14 @@
-"""Population Stability Index and the drift verdict (build-plan section 10.2 / 10.4).
+"""Drift statistics: PSI and the out-of-training-range share (build-plan section 10.2).
 
-The *decision* half of drift monitoring, kept pure and deterministic so it can be unit
-tested against hand calculations and is immune to Evidently's API churn. Evidently is
-used only to render the HTML report (see ``drift.py``); the numbers that drive the
-verdict and the stored ``drift_stats`` come from here.
+Pure and deterministic, so each statistic can be checked against a hand calculation.
+How the statistics are turned into thresholds and a verdict lives in ``calibration.py``;
+``drift.py`` fetches the data and records the result.
 
-PSI compares a *reference* distribution against a *current* one by binning the
-reference into quantiles and summing ``(cur_frac - ref_frac) * ln(cur_frac / ref_frac)``
-over the bins. Rule of thumb: < 0.10 stable, 0.10-0.25 moderate, > 0.25 large shift.
+- **PSI** compares a *reference* distribution with a *current* one by binning the
+  reference into quantiles and summing ``(cur_frac - ref_frac) * ln(cur_frac / ref_frac)``
+  over the bins. 0 means identical; larger means more mass moved between bins.
+- **Out-of-range share** is the fraction of current values outside the reference's
+  ``[low, high]`` band -- inputs the model never saw in training.
 """
 
 from __future__ import annotations
@@ -25,28 +26,40 @@ DRIFT_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "drift.yml"
 
 @dataclass(frozen=True)
 class DriftConfig:
-    """Drift thresholds from ``config/drift.yml``."""
+    """Drift-monitoring parameters from ``config/drift.yml`` (see the file for meaning)."""
 
     current_window_days: int
     min_observations: int
-    psi_warning: float
-    psi_alert: float
-    share_drifting_warning: float
-    share_drifting_alert: float
     psi_bins: int
+    exclude_groups: tuple[str, ...]
+    calibration_windows: int
+    calibration_seed: int
+    psi_saturation_median: float
+    range_quantile_low: float
+    range_quantile_high: float
+    warning_false_alarm_rate: float
+    alert_false_alarm_rate: float
+    share_drifting_alert: float
+    max_staleness_days: int
 
 
 def load_drift_config(path: Path = DRIFT_CONFIG_PATH) -> DriftConfig:
-    """Load drift thresholds from ``drift.yml``."""
+    """Load drift-monitoring parameters from ``drift.yml``."""
     data = yaml.safe_load(path.read_text())
     return DriftConfig(
         current_window_days=int(data["current_window_days"]),
         min_observations=int(data["min_observations"]),
-        psi_warning=float(data["psi_warning"]),
-        psi_alert=float(data["psi_alert"]),
-        share_drifting_warning=float(data["share_drifting_warning"]),
-        share_drifting_alert=float(data["share_drifting_alert"]),
         psi_bins=int(data["psi_bins"]),
+        exclude_groups=tuple(data.get("exclude_groups", [])),
+        calibration_windows=int(data["calibration_windows"]),
+        calibration_seed=int(data["calibration_seed"]),
+        psi_saturation_median=float(data["psi_saturation_median"]),
+        range_quantile_low=float(data["range_quantile_low"]),
+        range_quantile_high=float(data["range_quantile_high"]),
+        warning_false_alarm_rate=float(data["warning_false_alarm_rate"]),
+        alert_false_alarm_rate=float(data["alert_false_alarm_rate"]),
+        share_drifting_alert=float(data["share_drifting_alert"]),
+        max_staleness_days=int(data["max_staleness_days"]),
     )
 
 
@@ -61,10 +74,10 @@ def psi(
 ) -> float:
     """Population Stability Index of ``current`` versus ``reference`` (0 = identical).
 
-    Bins are the ``bins``-quantile edges of the reference (deciles by default). Empty
-    bins are floored at ``epsilon`` so the log term stays finite. A reference with no
-    variation (all equal) or an empty window yields ``0.0`` -- there is nothing to drift
-    against.
+    Bins are the ``bins``-quantile edges of the reference (deciles by default), with the
+    outer edges opened to +/-infinity so values beyond the reference still land in a bin.
+    Empty bins are floored at ``epsilon`` so the log term stays finite. A reference with
+    no variation (all equal) or an empty window yields ``0.0``.
 
     Args:
         reference: Reference-window values (the training distribution).
@@ -80,8 +93,8 @@ def psi(
     if ref.size == 0 or cur.size == 0:
         return 0.0
 
-    # Quantile edges from the reference; collapse to a single open interval if the
-    # reference is (near-)constant so we never create zero-width bins.
+    # Quantile edges from the reference; collapse duplicates so a (near-)constant
+    # reference never creates zero-width bins.
     quantiles = np.linspace(0.0, 1.0, bins + 1)
     edges = np.unique(np.quantile(ref, quantiles))
     if edges.size < 2:
@@ -95,68 +108,32 @@ def psi(
     return float(np.sum((cur_frac - ref_frac) * np.log(cur_frac / ref_frac)))
 
 
-def feature_psi(
-    reference: pd.DataFrame, current: pd.DataFrame, feature_cols: list[str], bins: int = 10
-) -> dict[str, float]:
-    """PSI per feature column (reference vs current)."""
-    return {
-        col: psi(reference[col].to_numpy(), current[col].to_numpy(), bins=bins)
-        for col in feature_cols
-    }
+def out_of_range_share(current: npt.ArrayLike, low: float, high: float) -> float:
+    """Fraction of the finite ``current`` values strictly outside ``[low, high]``.
 
-
-@dataclass(frozen=True)
-class DriftVerdict:
-    """Outcome of the drift assessment: the overall call plus the supporting numbers."""
-
-    verdict: str  # "ok" | "warning" | "alert"
-    share_drifting: float
-    features_warning: list[str]
-    features_alert: list[str]
-    prediction_psi: float
-    reason: str
-
-
-def assess_drift(
-    per_feature_psi: dict[str, float], prediction_psi: float, config: DriftConfig
-) -> DriftVerdict:
-    """Turn per-feature and prediction PSI into an overall verdict (pure, no I/O).
-
-    Escalates to ``alert`` when any single feature or the prediction distribution
-    breaches the alert band, or when the *share* of features drifting is broad enough;
-    to ``warning`` on the corresponding softer conditions; otherwise ``ok``. Broad drift
-    (many features at once) is treated as more serious than a single feature moving.
+    Returns ``0.0`` for an empty window (nothing is out of range).
     """
-    n = len(per_feature_psi)
-    features_warning = sorted(c for c, v in per_feature_psi.items() if v >= config.psi_warning)
-    features_alert = sorted(c for c, v in per_feature_psi.items() if v >= config.psi_alert)
-    share_drifting = len(features_warning) / n if n else 0.0
+    cur = _finite(current)
+    if cur.size == 0:
+        return 0.0
+    return float(np.mean((cur < low) | (cur > high)))
 
-    if (
-        features_alert
-        or prediction_psi >= config.psi_alert
-        or share_drifting >= config.share_drifting_alert
-    ):
-        verdict = "alert"
-    elif (
-        features_warning
-        or prediction_psi >= config.psi_warning
-        or share_drifting >= config.share_drifting_warning
-    ):
-        verdict = "warning"
-    else:
-        verdict = "ok"
 
-    reason = (
-        f"{len(features_warning)}/{n} features over PSI {config.psi_warning:g} "
-        f"(share {share_drifting:.0%}), {len(features_alert)} over {config.psi_alert:g}; "
-        f"prediction PSI {prediction_psi:.3f}"
-    )
-    return DriftVerdict(
-        verdict=verdict,
-        share_drifting=share_drifting,
-        features_warning=features_warning,
-        features_alert=features_alert,
-        prediction_psi=prediction_psi,
-        reason=reason,
-    )
+def window_statistics(
+    reference: pd.DataFrame,
+    current: pd.DataFrame,
+    columns: list[str],
+    range_low: dict[str, float],
+    range_high: dict[str, float],
+    bins: int = 10,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """PSI and out-of-range share for each column of one current window.
+
+    Returns:
+        ``(psi_by_column, out_of_range_by_column)``.
+    """
+    psi_by = {c: psi(reference[c].to_numpy(), current[c].to_numpy(), bins=bins) for c in columns}
+    range_by = {
+        c: out_of_range_share(current[c].to_numpy(), range_low[c], range_high[c]) for c in columns
+    }
+    return psi_by, range_by

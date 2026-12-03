@@ -5,6 +5,7 @@ name and deletes it on teardown so the real registry stays clean.
 """
 
 import contextlib
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -57,3 +58,45 @@ def test_register_promote_load_and_predict_by_stage():
     preds = np.asarray(model.predict(x.head(5)))
     assert preds.shape == (5,)
     assert np.all(preds > 0)  # exponentiated -> positive vol levels
+
+
+def test_registration_attaches_a_capped_reference_and_calibration():
+    import json
+
+    import mlflow
+
+    from volatility_mlops.monitoring.calibration import PREDICTION_COLUMN
+    from volatility_mlops.monitoring.reference import MAX_REFERENCE_ROWS
+
+    cols = ["f1", "f2", "month"]  # "month" is a calendar feature: excluded from drift
+    rng = np.random.default_rng(1)
+    dates = pd.bdate_range("2020-01-01", periods=300).date
+    panel = pd.DataFrame(
+        {
+            "trade_date": np.repeat(dates, 20),  # 6000 rows > the 5000-row cap
+            "f1": rng.normal(0, 1, 6000),
+            "f2": rng.normal(0, 1, 6000),
+            "month": np.tile(np.arange(1, 13), 500),
+        }
+    )
+    y = np.log(np.abs(rng.normal(0.2, 0.05, 6000)) + 0.01)
+    pipeline = build_pipeline({"max_iter": 30}).fit(panel[cols], y)
+
+    register_pipeline(
+        pipeline, cols, panel.head(5), TEST_MODEL, {"test": 1}, reference_features=panel
+    )
+    run_id = get_production_info(TEST_MODEL)["run_id"]
+    ref = pd.read_parquet(
+        mlflow.artifacts.download_artifacts(
+            run_id=run_id, artifact_path="reference/reference_features.parquet"
+        )
+    )
+    cal_path = mlflow.artifacts.download_artifacts(
+        run_id=run_id, artifact_path="reference/drift_calibration.json"
+    )
+    cal = json.loads(Path(cal_path).read_text())
+    assert len(ref) == MAX_REFERENCE_ROWS  # capped on the registration path too
+    assert PREDICTION_COLUMN in ref.columns
+    assert cal["monitored_columns"] == ["f1", "f2", PREDICTION_COLUMN]  # month excluded
+    assert cal["train_start"] == str(dates[0])
+    assert cal["train_end"] == str(dates[-1])

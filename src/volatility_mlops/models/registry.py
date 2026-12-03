@@ -34,7 +34,11 @@ from volatility_mlops.models.baselines import TARGET
 from volatility_mlops.models.evaluate import load_labeled_panel
 from volatility_mlops.models.pipeline import build_pipeline
 from volatility_mlops.models.tracking import configure_mlflow, git_sha
-from volatility_mlops.monitoring.reference import log_reference_artifact
+from volatility_mlops.monitoring.reference import (
+    build_drift_baseline,
+    log_calibration,
+    log_reference_sample,
+)
 
 # repo_root/src/volatility_mlops/models/registry.py -> parents[3] == repo root
 MODEL_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "model.yml"
@@ -116,9 +120,10 @@ def register_pipeline(
         stage: Registry stage to transition the new version into. Defaults to
             ``"Production"`` (the manual Day-15 path); the weekly retrain flow passes
             ``"Staging"`` so the promotion gate decides whether it reaches Production.
-        reference_features: The model's training feature rows, snapshotted as the frozen
-            drift reference window (build-plan section 10.2) and attached to this run.
-            When omitted, no reference is logged (the drift monitor backfills on first use).
+        reference_features: The model's full labelled training panel. A capped sample of
+            it (the frozen drift reference, build-plan section 10.2) and the drift
+            thresholds calibrated on it are attached to this run. When omitted, nothing
+            is logged (the drift monitor backfills on first use).
 
     Returns:
         The registered version number now in ``stage``.
@@ -134,8 +139,15 @@ def register_pipeline(
         mlflow.log_params(params)
         mlflow.log_dict({"features": feature_cols}, "feature_list.json")
         if reference_features is not None:
-            # Frozen drift reference: the distribution the model trained on.
-            log_reference_artifact(reference_features[["trade_date", *feature_cols]])
+            # Frozen drift baseline: a capped sample of the training distribution plus
+            # the thresholds learned from it (monitoring/reference.py).
+            reference, calibration = build_drift_baseline(
+                reference_features,
+                feature_cols,
+                lambda rows: np.exp(pipeline.predict(rows[feature_cols])),
+            )
+            log_reference_sample(reference)
+            log_calibration(calibration)
         mlflow.pyfunc.log_model(
             artifact_path="model",
             python_model=VolatilityModel(pipeline, feature_cols),
