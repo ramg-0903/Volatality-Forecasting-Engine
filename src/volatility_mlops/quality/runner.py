@@ -109,10 +109,18 @@ def persist(engine: Engine, results: Sequence[CheckResult], run_date: date) -> N
 
 
 def _load_window(engine: Engine, start: date | None, end: date | None) -> pd.DataFrame:
-    """Load OHLCV over an optional ``[start, end]`` window, ``trade_date`` as date."""
+    """Load OHLCV over an optional ``[start, end]`` window, ``trade_date`` as date.
+
+    With a ``start``, the last stored session before it is included too, so the return
+    INTO the window's first day is checked as well: a seam between freshly re-ingested
+    rows and older stored rows (e.g. an unhandled split) lies exactly there.
+    """
     clauses, params = [], {}
     if start is not None:
-        clauses.append("trade_date >= :start")
+        clauses.append(
+            "trade_date >= coalesce("
+            "(SELECT max(trade_date) FROM raw_ohlcv WHERE trade_date < :start), :start)"
+        )
         params["start"] = start
     if end is not None:
         clauses.append("trade_date <= :end")

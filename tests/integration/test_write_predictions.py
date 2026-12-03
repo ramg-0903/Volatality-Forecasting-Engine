@@ -157,6 +157,28 @@ def test_an_issued_live_forecast_cannot_be_changed(engine, model_and_info):
     assert stored == key.predicted_vol
 
 
+def test_a_rerun_never_rewrites_an_issued_live_forecast(engine, model_and_info):
+    # Within rounding noise the re-run is accepted, but the stored record is kept
+    # byte-for-byte: the database never updates a live row.
+    model, info = model_and_info
+    write_predictions(engine, model, info)
+    query = text(
+        "SELECT ticker, as_of_date, predicted_vol FROM predictions "
+        "WHERE model_name = :m AND model_version = :v AND source = 'live' "
+        "ORDER BY as_of_date DESC, ticker LIMIT 1"
+    )
+    params = {"m": info["name"], "v": str(info["version"])}
+    with engine.connect() as conn:
+        key = conn.execute(query, params).one()
+    noisy = float(key.predicted_vol) * (1 + 1e-8)
+    frame = pd.DataFrame(
+        {"ticker": [key.ticker], "trade_date": [key.as_of_date], "predicted_vol": [noisy]}
+    )
+    upsert_prediction_frame(engine, frame, info, source="live")
+    with engine.connect() as conn:
+        assert conn.execute(query, params).one().predicted_vol == key.predicted_vol
+
+
 def test_live_and_backfill_rows_for_one_date_coexist(engine, model_and_info):
     # Once a live date matures, the backfill demo also forecasts it: that must add a
     # separate backfill row, never overwrite (or collide with) the live one.

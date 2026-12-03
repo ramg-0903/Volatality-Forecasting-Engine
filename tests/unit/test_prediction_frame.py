@@ -158,6 +158,13 @@ def test_an_identical_live_rerun_is_allowed():
     assert upsert_prediction_frame(engine, _frame([0.2, 0.3]), INFO) == 2  # type: ignore[arg-type]
 
 
+def test_a_live_rerun_within_rounding_noise_is_allowed():
+    # Re-adjusted prices are re-rounded, so a re-computed forecast can differ in the 8th
+    # digit. That is the same forecast, not a change (the database keeps the issued value).
+    engine = _FakeEngine(issued=[("T0", date(2026, 8, 3), 0.2)])
+    assert upsert_prediction_frame(engine, _frame([0.2 * (1 + 1e-8)]), INFO) == 1  # type: ignore[arg-type]
+
+
 def test_a_backfill_row_may_be_recomputed():
     # Backfill rows are demo rows, regenerated after the fact by design; only live is frozen.
     engine = _FakeEngine(issued=[("T0", date(2026, 8, 3), 0.2)])
@@ -186,3 +193,21 @@ def test_out_of_sample_boundary_is_exactly_one_horizon_after_train_end(as_of, al
     else:
         with pytest.raises(ValueError, match="in-sample"):
             _require_out_of_sample([as_of], INFO)
+
+
+def test_the_daily_ingest_checks_for_readjusted_history(monkeypatch):
+    # The daily flow re-ingests only a few sessions; without history_start a dividend or
+    # split would leave a fake jump at the seam (ingestion/ohlcv.py). No DB, no network.
+    from volatility_mlops.flows import daily
+    from volatility_mlops.ingestion.universe import load_universe
+
+    calls = []
+    monkeypatch.setattr(daily, "get_engine", lambda: None)
+    monkeypatch.setattr(daily, "seed_dim_ticker", lambda engine, universe: None)
+    monkeypatch.setattr(
+        daily,
+        "ingest_ohlcv",
+        lambda *a, **kw: calls.append(kw) or SimpleNamespace(rows_written=0),
+    )
+    daily.ingest_prices.fn(date(2026, 9, 1), date(2026, 9, 9))
+    assert calls == [{"history_start": load_universe().history_start}]

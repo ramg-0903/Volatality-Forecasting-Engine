@@ -12,7 +12,8 @@ from sqlalchemy import text
 
 from volatility_mlops.db.engine import get_engine
 from volatility_mlops.quality.base import Severity
-from volatility_mlops.quality.runner import run_quality_checks
+from volatility_mlops.quality.checks import _log_returns
+from volatility_mlops.quality.runner import _load_window, run_quality_checks
 
 pytestmark = pytest.mark.integration
 
@@ -48,3 +49,17 @@ def test_run_persists_results_and_real_data_passes_error_gates(engine):
     # Real data must clear every ERROR-severity gate (warn-level flags are allowed).
     errors = [r for r in results if r.severity is Severity.ERROR and not r.passed]
     assert errors == [], f"unexpected error-severity failures: {errors}"
+
+
+def test_a_window_includes_the_session_before_it(engine):
+    # The return INTO the window's first day must be checked: after an incremental
+    # re-ingest, a seam with the older stored rows (e.g. an unhandled split) lies there.
+    with engine.connect() as conn:
+        latest = conn.execute(text("SELECT max(trade_date) FROM raw_ohlcv")).scalar_one()
+        previous = conn.execute(
+            text("SELECT max(trade_date) FROM raw_ohlcv WHERE trade_date < :d"), {"d": latest}
+        ).scalar_one()
+    window = _load_window(engine, start=latest, end=latest)
+    assert sorted(set(window["trade_date"])) == [previous, latest]
+    # ...so a one-day window still yields one return per ticker, not none.
+    assert _log_returns(window).notna().sum() == window["ticker"].nunique()
