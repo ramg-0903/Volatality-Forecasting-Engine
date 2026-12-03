@@ -21,8 +21,19 @@ history:
 
 The result (:class:`DriftCalibration`) is stored next to the model's frozen reference, so
 a model's drift is always judged against what was normal *for that model's training
-data*. The forecast itself is monitored as one more column (``predicted_vol``), which is
-how prediction drift (section 10.2) is covered.
+data*. The forecast itself is monitored as one more column (``predicted_vol``) -- the
+prediction-drift check of section 10.2.
+
+Limits, stated plainly:
+
+- The false-alarm targets hold on the calibration windows by construction (the thresholds
+  are their quantiles), so a rate measured on overlapping "held-out" windows of the same
+  history is in-sample too; an honest estimate needs a later, time-separated period.
+- On the real data ``predicted_vol``'s PSI saturates, so it is range-checked only: a
+  forecast leaving the training range is caught, but one collapsing *inside* it (e.g. a
+  near-constant output) is not.
+- ``predicted_vol`` on the training rows is the model's in-sample fit; live forecasts are
+  out-of-sample and may be slightly more dispersed for that reason alone.
 """
 
 from __future__ import annotations
@@ -34,7 +45,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from volatility_mlops.monitoring.psi import DriftConfig, out_of_range_share, psi
+from volatility_mlops.monitoring.psi import DriftConfig, window_statistics
 
 PREDICTION_COLUMN = "predicted_vol"
 
@@ -59,7 +70,8 @@ class DriftCalibration:
     alert_quantile: float
     share_alert: float | None  # broad drift: this share of columns at warning -> alert (None: off)
     n_windows: int
-    window_days: int
+    window_days: int  # window length and PSI bins the thresholds are valid for
+    psi_bins: int
     train_start: date
     train_end: date
 
@@ -79,16 +91,6 @@ class DriftCalibration:
         return cls(**fields)
 
 
-def _beyond(
-    psi_matrix: np.ndarray, range_matrix: np.ndarray, tp: np.ndarray, tr: np.ndarray
-) -> np.ndarray:
-    """Per window x column: is the column beyond its threshold (PSI or range)?"""
-    hits = range_matrix > tr
-    if psi_matrix.size:
-        hits[:, : psi_matrix.shape[1]] |= psi_matrix > tp
-    return hits
-
-
 def _joint_quantile(
     psi_matrix: np.ndarray,
     range_matrix: np.ndarray,
@@ -97,30 +99,37 @@ def _joint_quantile(
 ) -> tuple[float, np.ndarray, np.ndarray]:
     """Smallest grid quantile whose per-column thresholds keep the window rate <= target.
 
-    A window "trips" when any column exceeds its threshold, or when ``also_tripped`` is
-    set for it (another rule that fires at the same level, e.g. broad drift).
-
-    Args:
-        psi_matrix: Window x PSI-column statistics. Its columns must be the FIRST
-            columns of ``range_matrix`` (PSI columns are a prefix of the monitored ones
-            after reordering by the caller).
-        range_matrix: Window x monitored-column out-of-range shares.
-        target_rate: Allowed share of normal windows that trip.
-        also_tripped: Optional per-window mask OR-ed into the trip condition.
+    A window "trips" when any column exceeds its threshold (PSI or range), or when
+    ``also_tripped`` is set for it (another rule that fires at the same level, e.g. broad
+    drift). Both matrices are windows x monitored columns; columns not checked by PSI hold
+    0, so their PSI threshold is 0 and ``0 > 0`` never trips.
 
     Returns ``(q, psi_thresholds, range_thresholds)``; columns are compared with ``>``.
     """
     extra = np.zeros(len(range_matrix), dtype=bool) if also_tripped is None else also_tripped
-    q = 1.0
-    for candidate in _QUANTILE_GRID:
-        tp = np.quantile(psi_matrix, candidate, axis=0) if psi_matrix.size else np.array([])
-        tr = np.quantile(range_matrix, candidate, axis=0)
-        tripped = _beyond(psi_matrix, range_matrix, tp, tr).any(axis=1) | extra
+    for q in _QUANTILE_GRID:  # ends at 1.0, where no column trips
+        tp = np.quantile(psi_matrix, q, axis=0)
+        tr = np.quantile(range_matrix, q, axis=0)
+        tripped = ((psi_matrix > tp) | (range_matrix > tr)).any(axis=1) | extra
         if np.mean(tripped) <= target_rate:
-            q = float(candidate)
             break
-    tp = np.quantile(psi_matrix, q, axis=0) if psi_matrix.size else np.array([])
-    return q, tp, np.quantile(range_matrix, q, axis=0)
+    return float(q), tp, tr
+
+
+def _broad_share_threshold(null_share: np.ndarray, budget: float, floor: float) -> float | None:
+    """Smallest share ``s >= floor`` reached by at most ``budget`` of normal windows.
+
+    Args:
+        null_share: Per normal window, the share of monitored columns at warning level.
+        budget: Allowed fraction of normal windows with share >= the threshold.
+        floor: Never alert on broad drift below this share.
+
+    Returns:
+        The threshold, or ``None`` (rule off) if even the largest share observed is
+        reached by more than ``budget`` of normal windows.
+    """
+    fitting = [float(s) for s in np.unique(null_share) if np.mean(null_share >= s) <= budget]
+    return max(fitting[0], floor) if fitting else None
 
 
 def calibrate_drift(
@@ -156,65 +165,60 @@ def calibrate_drift(
 
     low = {c: float(np.nanquantile(reference[c], config.range_quantile_low)) for c in columns}
     high = {c: float(np.nanquantile(reference[c], config.range_quantile_high)) for c in columns}
-    ref_values = {c: reference[c].to_numpy(dtype=float) for c in columns}
-    hist_values = {c: hist[c].to_numpy(dtype=float) for c in columns}
 
     psi_rows, range_rows = [], []
     for s in starts:
         lo = np.searchsorted(row_dates, dates[s], side="left")
         hi = np.searchsorted(row_dates, dates[s + window - 1], side="right")
-        psi_rows.append(
-            [psi(ref_values[c], hist_values[c][lo:hi], bins=config.psi_bins) for c in columns]
+        psi_by, range_by = window_statistics(
+            reference, hist.iloc[lo:hi], columns, low, high, config.psi_bins
         )
-        range_rows.append(
-            [out_of_range_share(hist_values[c][lo:hi], low[c], high[c]) for c in columns]
-        )
+        psi_rows.append([psi_by[c] for c in columns])
+        range_rows.append([range_by[c] for c in columns])
     psi_all, range_all = np.array(psi_rows), np.array(range_rows)
 
     null_median = dict(zip(columns, np.median(psi_all, axis=0).tolist(), strict=True))
     psi_cols = [c for c in columns if null_median[c] <= config.psi_saturation_median]
-    # Order columns PSI-first so the PSI statistics line up with the first range columns.
-    ordered = psi_cols + [c for c in columns if c not in psi_cols]
-    order = [columns.index(c) for c in ordered]
-    psi_used = psi_all[:, order[: len(psi_cols)]]
-    range_used = range_all[:, order]
+    psi_all[:, [c not in psi_cols for c in columns]] = 0.0  # saturated: range-checked only
 
     # 1. Warning thresholds: at most warning_false_alarm_rate of normal windows warn.
-    qw, tpw, trw = _joint_quantile(psi_used, range_used, config.warning_false_alarm_rate)
+    qw, tpw, trw = _joint_quantile(psi_all, range_all, config.warning_false_alarm_rate)
 
     # 2. Broad drift: the share of columns at warning level that only alert_rate/2 of
     #    normal windows reach, never below the configured floor. Correlated columns (the
     #    volatility features move together) make a fixed share fire far too often.
-    null_share = _beyond(psi_used, range_used, tpw, trw).mean(axis=1)
-    half_budget = config.alert_false_alarm_rate / 2
-    fitting = [float(s) for s in np.unique(null_share) if np.mean(null_share >= s) <= half_budget]
-    # None: even "every column warns at once" happens too often in normal history, so the
-    # broad rule would only add false alarms -- it is switched off for this model.
-    share_alert = max(fitting[0], config.share_drifting_alert) if fitting else None
+    null_share = ((psi_all > tpw) | (range_all > trw)).mean(axis=1)
+    share_alert = _broad_share_threshold(
+        null_share, config.alert_false_alarm_rate / 2, config.share_drifting_alert
+    )
     broad = (
         null_share >= share_alert if share_alert is not None else np.zeros(len(null_share), bool)
     )
 
     # 3. Alert thresholds: the whole alert rule (any column OR broad) stays within target.
-    qa, tpa, tra = _joint_quantile(psi_used, range_used, config.alert_false_alarm_rate, broad)
-    # An alert threshold is never below its warning threshold.
-    tpa, tra = np.maximum(tpa, tpw), np.maximum(tra, trw)
+    #    The target is stricter and broad only adds trips, so qa >= qw: alert thresholds
+    #    are never below warning ones.
+    qa, tpa, tra = _joint_quantile(psi_all, range_all, config.alert_false_alarm_rate, broad)
+
+    def by_column(values: np.ndarray, keep: list[str]) -> dict[str, float]:
+        return {c: float(v) for c, v in zip(columns, values, strict=True) if c in keep}
 
     return DriftCalibration(
         monitored_columns=list(columns),
         psi_columns=psi_cols,
         range_low=low,
         range_high=high,
-        psi_warning=dict(zip(psi_cols, tpw.tolist(), strict=True)),
-        psi_alert=dict(zip(psi_cols, tpa.tolist(), strict=True)),
-        range_warning=dict(zip(ordered, trw.tolist(), strict=True)),
-        range_alert=dict(zip(ordered, tra.tolist(), strict=True)),
+        psi_warning=by_column(tpw, psi_cols),
+        psi_alert=by_column(tpa, psi_cols),
+        range_warning=by_column(trw, columns),
+        range_alert=by_column(tra, columns),
         null_median_psi=null_median,
         warning_quantile=qw,
         alert_quantile=qa,
         share_alert=share_alert,
         n_windows=int(len(starts)),
         window_days=window,
+        psi_bins=config.psi_bins,
         train_start=pd.Timestamp(dates[0]).date(),
         train_end=pd.Timestamp(dates[-1]).date(),
     )
@@ -236,7 +240,6 @@ def assess_drift(
     psi_by_column: dict[str, float],
     range_by_column: dict[str, float],
     calibration: DriftCalibration,
-    config: DriftConfig,
 ) -> DriftVerdict:
     """Turn one window's statistics into a verdict using the learned thresholds (pure).
 
@@ -244,8 +247,7 @@ def assess_drift(
     out-of-range share exceeds the column's warning (alert) threshold. The verdict is
     ``alert`` if any column is at alert level or the share of columns at warning level
     reaches the calibrated ``share_alert`` (broad drift); ``warning`` if any column is at
-    warning level; otherwise ``ok``. ``config`` is accepted for symmetry with the other
-    steps; every threshold used here comes from the calibration.
+    warning level; otherwise ``ok``. Every threshold comes from the calibration.
     """
     cal = calibration
 
@@ -256,8 +258,8 @@ def assess_drift(
 
     warning = beyond(cal.psi_warning, cal.range_warning)
     alert = beyond(cal.psi_alert, cal.range_alert)
-    n = len(cal.monitored_columns)
-    share = len(warning) / n if n else 0.0
+    n = len(cal.monitored_columns)  # >= 1: predicted_vol is always monitored
+    share = len(warning) / n
 
     broad = cal.share_alert is not None and share >= cal.share_alert
     if alert or broad:
@@ -270,7 +272,7 @@ def assess_drift(
     prediction_drift = PREDICTION_COLUMN in warning
     shown = ", ".join(warning[:5]) + (", ..." if len(warning) > 5 else "")
     reason = (
-        f"{len(warning)}/{n} monitored columns beyond their normal-history range "
+        f"{len(warning)}/{n} monitored columns beyond their normal-history thresholds "
         f"(share {share:.0%}), {len(alert)} at alert level"
         + (f": {shown}" if warning else "")
         + ("; the forecast distribution itself has shifted" if prediction_drift else "")

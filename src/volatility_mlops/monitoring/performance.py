@@ -131,7 +131,9 @@ def rolling_metrics(outcomes: pd.DataFrame, window_days: int, min_outcomes: int)
 
 _SELECT_RESOLVED = text(
     """
-    SELECT p.model_name, p.model_version, p.source, p.as_of_date, p.ticker, p.predicted_vol,
+    -- o.predicted_vol: the forecast each outcome actually scored (may lag p.predicted_vol
+    -- until the next resolve run re-scores a changed forecast)
+    SELECT p.model_name, p.model_version, p.source, p.as_of_date, p.ticker, o.predicted_vol,
            o.realized_vol
     FROM prediction_outcomes o
     JOIN predictions p ON p.prediction_id = o.prediction_id
@@ -172,6 +174,22 @@ _UPSERT_METRICS = text(
 )
 
 
+# The series is recomputed in full, so a point that is no longer produced (its predictions
+# or outcomes were deleted, or its window fell below min_outcomes) must go too.
+_DELETE_STALE = text(
+    """
+    DELETE FROM performance_metrics m
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM unnest(CAST(:dates AS date[]), CAST(:names AS text[]),
+                    CAST(:versions AS text[]), CAST(:sources AS text[])) AS k(d, n, v, s)
+        WHERE k.d = m.metric_date AND k.n = m.model_name
+          AND k.v = m.model_version AND k.s = m.source
+    )
+    """
+)
+
+
 def _nullable(value: Any) -> float | None:
     """Store a non-finite metric (e.g. an undefined R-squared) as SQL NULL."""
     return float(value) if np.isfinite(value) else None
@@ -180,21 +198,19 @@ def _nullable(value: Any) -> float | None:
 def update_performance_metrics(
     engine: Engine, config: PerformanceConfig | None = None
 ) -> dict[str, Any]:
-    """Recompute the rolling series from all resolved outcomes and upsert it.
+    """Recompute the rolling series from all resolved outcomes and sync the table to it.
 
     The whole series is recomputed each run (resolved outcomes are small), so a late
-    resolution correctly updates every window it falls in; the upsert makes re-runs
-    leave the table unchanged.
+    resolution correctly updates every window it falls in. Changed points are upserted,
+    points no longer produced are deleted, and unchanged points are left untouched -- so a
+    re-run with no new outcomes leaves the table unchanged.
 
     Returns:
-        A summary: number of rows written and the latest point per model and source.
+        A summary: number of points in the series and the latest point per model+source.
     """
     cfg = config or load_performance_config()
     resolved = pd.read_sql(_SELECT_RESOLVED, engine)
     series = rolling_metrics(resolved, cfg.rolling_window_days, cfg.min_outcomes)
-    if series.empty:
-        log.info("performance: no full %d-day window yet", cfg.rolling_window_days)
-        return {"rows_written": 0, "latest": []}
 
     records = [
         {
@@ -208,8 +224,19 @@ def update_performance_metrics(
         }
         for r in series.to_dict("records")
     ]
+    keys = {
+        "dates": [r["metric_date"] for r in records],
+        "names": [r["model_name"] for r in records],
+        "versions": [r["model_version"] for r in records],
+        "sources": [r["source"] for r in records],
+    }
     with engine.begin() as conn:
-        conn.execute(_UPSERT_METRICS, records)
+        conn.execute(_DELETE_STALE, keys)
+        if records:
+            conn.execute(_UPSERT_METRICS, records)
+    if series.empty:
+        log.info("performance: no full %d-day window yet", cfg.rolling_window_days)
+        return {"points": 0, "latest": []}
 
     latest = (
         series.sort_values("metric_date")
@@ -217,14 +244,14 @@ def update_performance_metrics(
         .tail(1)
         .to_dict("records")
     )
-    return {"rows_written": len(records), "latest": latest}
+    return {"points": len(records), "latest": latest}
 
 
 def main(argv: list[str] | None = None) -> int:
     """Recompute the rolling performance series once."""
     logging.basicConfig(level=logging.INFO)
     summary = update_performance_metrics(get_engine())
-    print(f"performance: wrote {summary['rows_written']} rolling points.")
+    print(f"performance: {summary['points']} rolling points.")
     for p in summary["latest"]:
         print(
             f"  {p['model_name']} v{p['model_version']} [{p['source']}] @ {p['metric_date']}: "

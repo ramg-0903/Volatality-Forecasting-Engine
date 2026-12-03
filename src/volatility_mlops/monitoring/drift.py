@@ -53,7 +53,7 @@ ARTIFACT_DIR = Path(__file__).resolve().parents[3] / "artifacts" / "drift"
 
 
 def build_current_window(
-    engine: Engine, feature_cols: list[str], as_of_date: date | None, window_days: int
+    engine: Engine, feature_cols: list[str], as_of_date: date, window_days: int
 ) -> pd.DataFrame:
     """Return feature rows for the trailing ``window_days`` trading days up to ``as_of_date``."""
     select_cols = ", ".join(["trade_date", *feature_cols])
@@ -61,7 +61,7 @@ def build_current_window(
         f"""
         WITH recent AS (
             SELECT DISTINCT trade_date FROM features
-            WHERE (:as_of IS NULL OR trade_date <= :as_of)
+            WHERE trade_date <= :as_of
             ORDER BY trade_date DESC
             LIMIT :window
         )
@@ -70,16 +70,18 @@ def build_current_window(
         ORDER BY trade_date
         """
     )
-    params = {"as_of": as_of_date, "window": window_days}
-    df = pd.read_sql(query, engine, params=params, parse_dates=["trade_date"])
+    df = pd.read_sql(
+        query,
+        engine,
+        params={"as_of": as_of_date, "window": window_days},
+        parse_dates=["trade_date"],
+    )
     df["trade_date"] = df["trade_date"].dt.date
     return df
 
 
 def staleness_trading_days(window_end: date, report_date: date) -> int:
     """Trading days strictly after ``window_end`` up to and including ``report_date``."""
-    if report_date <= window_end:
-        return 0
     return len(trading_days(window_end + timedelta(days=1), report_date))
 
 
@@ -152,6 +154,8 @@ def generate_drift_report(engine: Engine, as_of_date: date | None = None) -> dic
 
     Raises:
         RuntimeError: If there is no Production model to supply the baseline and forecasts.
+        ValueError: If ``drift.yml``'s window length or PSI bins differ from those the
+            model's thresholds were calibrated with (they would not mean the same thing).
     """
     info = get_production_info()
     if not info:
@@ -165,7 +169,14 @@ def generate_drift_report(engine: Engine, as_of_date: date | None = None) -> dic
     def predict(rows: pd.DataFrame) -> np.ndarray:
         return np.asarray(model.predict(rows[feature_cols]), dtype=float)
 
-    reference, calibration = load_drift_baseline(engine, info, predict, feature_cols)
+    reference, calibration = load_drift_baseline(info)
+    calibrated = (calibration.window_days, calibration.psi_bins)
+    if calibrated != (config.current_window_days, config.psi_bins):
+        raise ValueError(
+            f"drift.yml (window {config.current_window_days}, bins {config.psi_bins}) differs "
+            f"from the calibration of model v{info.get('version')} (window {calibrated[0]}, "
+            f"bins {calibrated[1]}); re-register the model to recalibrate"
+        )
     current = build_current_window(engine, feature_cols, report_date, config.current_window_days)
     cur_start = current["trade_date"].min() if not current.empty else None
     cur_end = current["trade_date"].max() if not current.empty else None
@@ -195,7 +206,7 @@ def generate_drift_report(engine: Engine, as_of_date: date | None = None) -> dic
             calibration.range_high,
             config.psi_bins,
         )
-        assessment = assess_drift(psi_by, range_by, calibration, config)
+        assessment = assess_drift(psi_by, range_by, calibration)
         verdict, reason = assessment.verdict, assessment.reason
         stats.update(
             {

@@ -2,10 +2,11 @@
 
 Marked ``integration``: needs Postgres (features) and a Production model. The headline
 guarantees: predictions are version-stamped, re-running is idempotent and keeps each
-row's original ``created_at``, resolves_on is after the as-of date, a corrupt forecast is
-rejected rather than written, an in-sample date cannot be written as ``live``, a forecast
-is keyed by model name as well as version, and a ticker missing from the latest date is
-reported rather than given a forecast from an older row.
+row's original ``created_at``, a corrupt forecast is rejected rather than written, an
+in-sample date cannot be written as ``live``, a forecast is keyed by model name, version
+and source (live and backfill rows for one date coexist), and a ticker missing from the
+latest date is reported rather than given a forecast from an older row. Rows written here
+are undone by the session restore in ``conftest.py``.
 """
 
 from __future__ import annotations
@@ -16,7 +17,6 @@ import numpy as np
 import pandas as pd
 import pytest
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
 
 from volatility_mlops.db.engine import get_engine
 from volatility_mlops.flows.daily import upsert_prediction_frame, write_predictions
@@ -66,17 +66,8 @@ def test_writes_version_stamped_rows(engine, model_and_info):
     assert row.model_name == info["name"]
     assert row.model_version == str(info["version"])
     assert float(row.predicted_vol) > 0.0  # vols are strictly positive
-    assert row.resolves_on > row.as_of_date  # horizon matures in the future
+    assert row.resolves_on > row.as_of_date
     assert row.horizon_days == 21
-
-
-def test_rerun_is_idempotent(engine, model_and_info):
-    model, info = model_and_info
-    write_predictions(engine, model, info)
-    before = _count(engine, info["version"])
-    write_predictions(engine, model, info)  # same day, same model version
-    after = _count(engine, info["version"])
-    assert after == before  # upsert overwrote, did not append
 
 
 def test_missing_stamp_is_refused(engine, model_and_info):
@@ -112,8 +103,8 @@ def _live_rows(engine, version):
 
 
 def test_rerun_keeps_the_original_created_at(engine, model_and_info):
-    # created_at is the audit trail: when the forecast was FIRST made. A re-run must not
-    # move it forward (it used to be reset to now() on every upsert).
+    # created_at records when the forecast was FIRST made; a re-run must neither move it
+    # nor add rows.
     model, info = model_and_info
     write_predictions(engine, model, info)
     first = _live_rows(engine, info["version"])
@@ -124,30 +115,47 @@ def test_rerun_keeps_the_original_created_at(engine, model_and_info):
 def test_in_sample_date_cannot_be_written_as_live(engine, model_and_info):
     model, info = model_and_info
     train_end = model_train_end(info)
-    assert train_end is not None, "Production model lacks train_end; run make repair-train-end"
+    assert train_end is not None, "Production model has no train_end tag"
     before = _count(engine, info["version"])
     with pytest.raises(ValueError, match="in-sample"):
         write_predictions(engine, model, info, as_of_date=train_end)
     assert _count(engine, info["version"]) == before
 
 
-def test_an_existing_live_row_cannot_be_relabelled(engine, model_and_info):
-    # Re-writing a live prediction's key as "backfill" is rejected by the database
-    # trigger (migration 0005), and the whole batch rolls back.
+def test_live_and_backfill_rows_for_one_date_coexist(engine, model_and_info):
+    # Once a live date matures, the backfill demo also forecasts it: that must add a
+    # separate backfill row, never overwrite (or collide with) the live one.
     model, info = model_and_info
     write_predictions(engine, model, info)
-    row = _live_rows(engine, info["version"])[0]
+    live = _live_rows(engine, info["version"])
     with engine.connect() as conn:
         key = conn.execute(
             text("SELECT ticker, as_of_date FROM predictions WHERE prediction_id = :id"),
-            {"id": row.prediction_id},
+            {"id": live[0].prediction_id},
         ).one()
     frame = pd.DataFrame(
         {"ticker": [key.ticker], "trade_date": [key.as_of_date], "predicted_vol": [0.2]}
     )
-    with pytest.raises(IntegrityError, match="immutable"):
-        upsert_prediction_frame(engine, frame, info, 21, source="backfill")
-    assert _live_rows(engine, info["version"])[0] == row  # unchanged
+    upsert_prediction_frame(engine, frame, info, 21, source="backfill")
+    with engine.connect() as conn:
+        sources = (
+            conn.execute(
+                text(
+                    "SELECT source FROM predictions WHERE ticker = :t AND as_of_date = :d "
+                    "AND model_name = :m AND model_version = :v ORDER BY source"
+                ),
+                {
+                    "t": key.ticker,
+                    "d": key.as_of_date,
+                    "m": info["name"],
+                    "v": str(info["version"]),
+                },
+            )
+            .scalars()
+            .all()
+        )
+    assert sources == ["backfill", "live"]
+    assert _live_rows(engine, info["version"]) == live  # live rows untouched
 
 
 def test_same_version_of_two_different_models_does_not_collide(engine, model_and_info):

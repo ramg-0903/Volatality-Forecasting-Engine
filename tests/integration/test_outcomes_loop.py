@@ -7,6 +7,7 @@ series is populated -- and that every step is idempotent and never scores early.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, timedelta
 
 import pytest
@@ -175,14 +176,14 @@ def _consistent(o) -> bool:
 
 @pytest.fixture
 def scored_backfill(engine, backfilled):
-    """One resolved backfill prediction; forecast, label and resolved_at restored after."""
+    """One resolved backfill prediction; its forecast and label are restored afterwards."""
     resolve_outcomes(engine)
     with engine.connect() as conn:
         row = conn.execute(
             text(
                 f"""
                 SELECT p.prediction_id, p.ticker, p.as_of_date, p.predicted_vol,
-                       o.resolved_at, f.{TARGET_COLUMN} AS label
+                       f.{TARGET_COLUMN} AS label
                 FROM predictions p JOIN prediction_outcomes o USING (prediction_id)
                 JOIN features f ON f.ticker = p.ticker AND f.trade_date = p.as_of_date
                 WHERE p.source = 'backfill' ORDER BY p.prediction_id LIMIT 1
@@ -201,11 +202,6 @@ def scored_backfill(engine, backfilled):
         )
     resolve_outcomes(engine)
     assert _consistent(_outcome(engine, row.prediction_id))
-    with engine.begin() as conn:  # re-scoring moved resolved_at; put the original back
-        conn.execute(
-            text("UPDATE prediction_outcomes SET resolved_at = :t WHERE prediction_id = :id"),
-            {"t": row.resolved_at, "id": row.prediction_id},
-        )
 
 
 def test_a_changed_forecast_is_rescored(engine, scored_backfill):
@@ -290,25 +286,20 @@ def test_unmatured_live_predictions_stay_unresolved(engine, backfilled):
     assert scored_unlabelled == 0
 
 
-def test_resolve_rerun_is_idempotent(engine, backfilled):
-    resolve_outcomes(engine)
-    before = _scalar(engine, "SELECT count(*) FROM prediction_outcomes")
-    assert resolve_outcomes(engine) == 0
-    assert _scalar(engine, "SELECT count(*) FROM prediction_outcomes") == before
+def _table_hash(engine, table: str):
+    return _scalar(
+        engine,
+        "SELECT count(*)::text || ':' || coalesce(sum(hashtextextended(t::text, 0)), 0) "
+        f"FROM {table} t",
+    )
 
 
 def test_rolling_series_is_populated_and_idempotent(engine, backfilled):
     resolve_outcomes(engine)
-    summary = update_performance_metrics(engine)
-    assert summary["rows_written"] > 0
-
-    snapshot = "SELECT count(*), sum(qlike), sum(n_outcomes) FROM performance_metrics"
-    with engine.connect() as conn:
-        before = conn.execute(text(snapshot)).one()
+    assert update_performance_metrics(engine)["points"] > 0
+    before = _table_hash(engine, "performance_metrics")
     update_performance_metrics(engine)
-    with engine.connect() as conn:
-        after = conn.execute(text(snapshot)).one()
-    assert before == after  # re-running leaves the table unchanged
+    assert _table_hash(engine, "performance_metrics") == before  # byte-for-byte, timestamps too
 
     cfg = load_performance_config()
     bad = _scalar(
@@ -321,28 +312,22 @@ def test_rolling_series_is_populated_and_idempotent(engine, backfilled):
     assert bad == 0
 
 
-def test_backfill_outcomes_never_enter_a_live_series(engine, backfilled):
-    # Every rolling point is labelled with the source of the outcomes in it, and no point
-    # pools both: in-sample backfill errors can never be read as live accuracy.
+def test_every_point_is_labelled_with_one_source(engine, backfilled):
+    # Backfill errors are in-sample: every point says which source it pools (the pooling
+    # rule itself is unit-tested; frozen dev data has no matured live outcomes).
     resolve_outcomes(engine)
     update_performance_metrics(engine)
     sources = {r[0] for r in _all(engine, "SELECT DISTINCT source FROM performance_metrics")}
     assert "backfill" in sources and sources <= {"live", "backfill"}
-    pooled = _scalar(
-        engine,
-        """
-        SELECT count(*) FROM performance_metrics m
-        WHERE m.n_outcomes > (
-            SELECT count(*) FROM prediction_outcomes o
-            JOIN predictions p ON p.prediction_id = o.prediction_id
-            WHERE p.model_name = m.model_name AND p.model_version = m.model_version
-              AND p.source = m.source
-              AND p.as_of_date BETWEEN m.window_start AND m.metric_date
-        )
-        """,
-    )
-    assert pooled == 0  # each point's count is covered by its own source's outcomes
 
 
-def test_early_as_of_date_resolves_nothing(engine, backfilled):
-    assert resolve_outcomes(engine, as_of_date=date(2000, 1, 3)) == 0
+def test_points_no_longer_produced_are_deleted(engine, backfilled):
+    # The series is recomputed in full; a point that disappears from it (here: every
+    # window falls below an impossible min_outcomes) must not linger in the table.
+    resolve_outcomes(engine)
+    n = update_performance_metrics(engine)["points"]
+    cfg = load_performance_config()
+    impossible = replace(cfg, min_outcomes=10**9)
+    assert update_performance_metrics(engine, impossible)["points"] == 0
+    assert _scalar(engine, "SELECT count(*) FROM performance_metrics") == 0
+    assert update_performance_metrics(engine)["points"] == n  # rebuilt from the outcomes

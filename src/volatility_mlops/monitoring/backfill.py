@@ -82,9 +82,7 @@ def backfill_predictions(
     if df.empty:
         return 0
     preds = np.asarray(model.predict(df[feature_cols]), dtype=float)
-    if preds.shape[0] != len(df):
-        raise ValueError(f"forecast count {preds.shape[0]} != {len(df)} feature rows")
-    frame = df[["ticker", "trade_date"]].assign(predicted_vol=preds)
+    frame = df[["ticker", "trade_date"]].assign(predicted_vol=preds)  # raises on a length mismatch
     return upsert_prediction_frame(engine, frame, info, horizon_days, source="backfill")
 
 

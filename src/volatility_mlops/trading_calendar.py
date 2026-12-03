@@ -84,12 +84,10 @@ def _calendar() -> tuple[date, pd.DatetimeIndex, CustomBusinessDay]:
 
 
 def _check_range(d: date) -> pd.Timestamp:
-    """Refuse a date outside ``[valid_from, _RULES_END]``, where closures are not known."""
+    """Refuse a date before ``valid_from``, where the closure list is not verified."""
     valid_from, _, _ = _calendar()
     if d < valid_from:
         raise ValueError(f"{d} is before the calendar's verified range (valid_from {valid_from})")
-    if d > _RULES_END:
-        raise ValueError(f"{d} is after the calendar's holiday rules end ({_RULES_END})")
     return pd.Timestamp(d)
 
 
@@ -128,9 +126,8 @@ def add_trading_days(d: date, n: int) -> date:
     direction of travel; ``n == 0`` rolls a non-trading ``d`` forward to the next session.
 
     Raises:
-        ValueError: If ``d`` or the result falls outside the calendar's range (e.g. a long
-            negative offset that walks back past ``valid_from``, where the closure list
-            is not verified, so the count would silently be wrong).
+        ValueError: If ``d`` or the result is before ``valid_from`` (e.g. a long negative
+            offset), where the closure list is not verified and the count could be wrong.
     """
     ts = _check_range(d)
     _, _, session = _calendar()

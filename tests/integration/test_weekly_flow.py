@@ -5,8 +5,8 @@ real flow under an ephemeral Prefect backend. The heavy, non-deterministic steps
 (hyperparameter search, per-fold evaluation, MLflow registration/promotion) are
 monkeypatched so the tests are fast and leave the registry untouched; what they verify
 is the flow WIRING: the gate decision drives promotion, and every run writes an
-auditable ``promotion_log`` row with its reason. Those rows are deleted after each test
-(they describe a fake challenger, not a real decision).
+auditable ``promotion_log`` row with its reason. Those rows (for a fake challenger) are
+undone by the session restore in ``conftest.py``.
 
 The promotion gate's own seven-criteria logic is covered separately in the unit tests.
 """
@@ -42,16 +42,6 @@ def _harness():
 @pytest.fixture(scope="module")
 def engine():
     return get_engine()
-
-
-@pytest.fixture(autouse=True)
-def _restore_promotion_log(engine):
-    """Delete the promotion_log rows a test writes (its challenger is the fake 99999)."""
-    with engine.connect() as conn:
-        last_id = conn.execute(text("SELECT coalesce(max(id), 0) FROM promotion_log")).scalar_one()
-    yield
-    with engine.begin() as conn:
-        conn.execute(text("DELETE FROM promotion_log WHERE id > :id"), {"id": last_id})
 
 
 @pytest.fixture

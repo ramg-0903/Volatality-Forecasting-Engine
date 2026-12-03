@@ -11,8 +11,6 @@
 # Early-close days (e.g. 1pm the day after Thanksgiving) are still trading days and are
 # NOT listed here.
 
-exchange: NYSE
-
 # The calendar has been verified against real trading dates from here on; asking it about
 # an earlier date raises instead of guessing (closures before this, e.g. 9/11, are not
 # listed).

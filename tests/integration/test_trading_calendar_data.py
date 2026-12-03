@@ -15,8 +15,7 @@ import pytest
 from sqlalchemy import text
 
 from volatility_mlops.db.engine import get_engine
-from volatility_mlops.monitoring.repair import repair_resolves_on
-from volatility_mlops.trading_calendar import is_trading_day, trading_days
+from volatility_mlops.trading_calendar import add_trading_days, is_trading_day, trading_days
 
 pytestmark = pytest.mark.integration
 
@@ -38,13 +37,14 @@ def test_calendar_matches_the_dates_the_market_traded(engine):
 
 
 def test_every_resolves_on_is_the_true_observable_date(engine):
-    repair_resolves_on(engine)
-    assert repair_resolves_on(engine) == 0  # idempotent
-
+    # Read-only: every stored resolves_on is 21 NYSE sessions after its as-of date and,
+    # where the label exists, the date it actually became observable.
     with engine.connect() as conn:
-        resolves = [
-            r[0] for r in conn.execute(text("SELECT DISTINCT resolves_on FROM predictions"))
-        ]
+        rows = conn.execute(
+            text("SELECT DISTINCT as_of_date, horizon_days, resolves_on FROM predictions")
+        ).all()
+        resolves = [r.resolves_on for r in rows]
+        wrong = [r for r in rows if add_trading_days(r.as_of_date, r.horizon_days) != r.resolves_on]
         mismatched = conn.execute(
             text(
                 """
@@ -55,5 +55,7 @@ def test_every_resolves_on_is_the_true_observable_date(engine):
                 """
             )
         ).scalar_one()
+    assert rows, "no predictions to check"
+    assert wrong == []
     assert all(is_trading_day(d) for d in resolves)
     assert mismatched == 0

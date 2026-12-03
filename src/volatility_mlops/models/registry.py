@@ -139,6 +139,7 @@ def register_pipeline(
     predictions = np.exp(pipeline.predict(sample))
     signature = infer_signature(sample, predictions)
 
+    model = VolatilityModel(pipeline, feature_cols)
     mlflow.set_experiment(_EXPERIMENT)
     with mlflow.start_run(run_name=f"register-{model_name}"):
         mlflow.set_tag("git_sha", git_sha())
@@ -148,15 +149,13 @@ def register_pipeline(
             # Frozen drift baseline: a capped sample of the training distribution plus
             # the thresholds learned from it (monitoring/reference.py).
             reference, calibration = build_drift_baseline(
-                reference_features,
-                feature_cols,
-                lambda rows: np.exp(pipeline.predict(rows[feature_cols])),
+                reference_features, feature_cols, lambda rows: model.predict(None, rows)
             )
             log_reference_sample(reference)
             log_calibration(calibration)
         mlflow.pyfunc.log_model(
             artifact_path="model",
-            python_model=VolatilityModel(pipeline, feature_cols),
+            python_model=model,
             signature=signature,
             input_example=sample,
             registered_model_name=model_name,
@@ -166,15 +165,16 @@ def register_pipeline(
 
     client = MlflowClient()
     version = _latest_version(client, model_name)
+    # Tag before the stage change, so a version is never in its stage without its tags.
+    client.set_model_version_tag(model_name, version, "git_sha", git_sha())
+    if reference_features is not None:
+        train_end = pd.Timestamp(reference_features["trade_date"].max()).date()
+        client.set_model_version_tag(model_name, version, TRAIN_END_TAG, train_end.isoformat())
     # Archive existing versions only when taking over Production; a new Staging
     # candidate must not disturb the live Production model.
     client.transition_model_version_stage(
         model_name, version, stage, archive_existing_versions=(stage == "Production")
     )
-    client.set_model_version_tag(model_name, version, "git_sha", git_sha())
-    if reference_features is not None:
-        train_end = pd.Timestamp(reference_features["trade_date"].max()).date()
-        client.set_model_version_tag(model_name, version, TRAIN_END_TAG, train_end.isoformat())
     return int(version)
 
 

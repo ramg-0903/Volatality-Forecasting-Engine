@@ -1,50 +1,58 @@
-"""Integration-suite guard: the suite must leave the dev database and registry unchanged.
+"""Integration-suite isolation: the suite leaves the dev database and registry as it found them.
 
 Integration tests run against the real dev Postgres and MLflow, because what they check
-is behaviour on the real data. The price is that a test which writes and forgets to
-clean up silently pollutes the data every later run (and the deploy) is built on. Each
-test is responsible for restoring what it touches; this session-scoped guard enforces it.
+is behaviour on the real data. Two mechanisms keep that from polluting it:
 
-Before the first integration test it fingerprints every table (row count plus an md5 of
-all rows, timestamps included) and the MLflow state (registered model versions and
-stages, active runs per experiment). After the last one it fingerprints again and
-reports every difference as an error at teardown, naming the table, so a leaking test is
-caught the run it is introduced.
+1. **Restore.** The monitoring/audit tables the tests legitimately write to (the outputs
+   of the code under test) are snapshotted before the first integration test and
+   restored after the last one -- including when a test fails midway.
+2. **Guard.** Every other table (raw prices, macro, features, ...) and the MLflow state
+   (registered model versions and stages, active runs per experiment) are fingerprinted
+   before and after; any difference fails the session at teardown, naming the table.
+   Tests that change these (e.g. editing a feature row) must restore them themselves.
 
-It only arms when integration tests were collected, and steps aside (with a warning) if
-the database is unreachable -- those tests skip or fail on their own in that case.
+Not covered: MLflow tags and artifacts, and files under ``artifacts/``.
 """
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
 from sqlalchemy import inspect, text
 
-_Fingerprint = dict[str, Any]
+from volatility_mlops.db.engine import get_engine
+
+# Outputs of the code under test; restored wholesale. Parents before children (FK order).
+RESTORED_TABLES = (
+    "predictions",
+    "prediction_outcomes",
+    "performance_metrics",
+    "drift_reports",
+    "promotion_log",
+)
 
 
-def _fingerprint() -> _Fingerprint:
+def _fingerprint() -> dict[str, Any]:
     from mlflow.tracking import MlflowClient
 
-    from volatility_mlops.db.engine import get_engine
     from volatility_mlops.models.tracking import configure_mlflow
 
     engine = get_engine()
-    out: _Fingerprint = {}
+    out: dict[str, Any] = {}
     with engine.connect() as conn:
         for table in sorted(inspect(engine).get_table_names()):
-            # Table names come from the catalog, not user input.
-            out[f"table {table}"] = conn.execute(
-                text(
-                    "SELECT count(*), "
-                    "md5(coalesce(string_agg(t::text, '|' ORDER BY t::text), '')) "
-                    f"FROM {table} t"
-                )
-            ).one()
+            # Table names come from the catalog, not user input. An order-independent sum
+            # of row hashes: no sort, no giant string.
+            out[f"table {table}"] = tuple(
+                conn.execute(
+                    text(
+                        "SELECT count(*), coalesce(sum(hashtextextended(t::text, 0)), 0) "
+                        f"FROM {table} t"
+                    )
+                ).one()
+            )
     configure_mlflow()
     client = MlflowClient()
     for model in client.search_registered_models():
@@ -56,26 +64,24 @@ def _fingerprint() -> _Fingerprint:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _suite_leaves_no_trace(request: pytest.FixtureRequest) -> Iterator[None]:
-    integration = any(item.get_closest_marker("integration") for item in request.session.items)
-    if not integration:
-        yield
-        return
+def _suite_leaves_no_trace() -> Iterator[None]:
+    engine = get_engine()
+    before = _fingerprint()
+    with engine.begin() as conn:
+        for table in RESTORED_TABLES:
+            conn.execute(text(f"DROP TABLE IF EXISTS _snap_{table}"))
+            conn.execute(text(f"CREATE TABLE _snap_{table} AS TABLE {table}"))
     try:
-        before = _fingerprint()
-    except Exception as exc:  # noqa: BLE001 -- no DB/MLflow: the tests report it themselves
-        warnings.warn(
-            f"isolation guard disabled: cannot fingerprint dev state ({exc})", stacklevel=1
-        )
         yield
-        return
-
-    yield
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f"TRUNCATE {', '.join(RESTORED_TABLES)}"))
+            for table in RESTORED_TABLES:
+                conn.execute(text(f"INSERT INTO {table} SELECT * FROM _snap_{table}"))
+                conn.execute(text(f"DROP TABLE _snap_{table}"))
 
     after = _fingerprint()
-    changed = sorted(
-        key for key in before.keys() | after.keys() if before.get(key) != after.get(key)
-    )
+    changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
     if changed:
         detail = "\n".join(f"  {k}: {before.get(k)} -> {after.get(k)}" for k in changed)
         pytest.fail(

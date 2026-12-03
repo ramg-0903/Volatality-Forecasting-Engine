@@ -96,6 +96,15 @@ def test_history_returns_ordered_series(client, ticker_with_features):
     assert dates == sorted(dates)  # oldest first
     # Every record says whether it is a live forecast or an in-sample backfill.
     assert all(r["source"] in {"live", "backfill"} for r in body["history"])
+    assert all(r["model_name"] for r in body["history"])
+
+
+def test_history_limit_keeps_the_most_recent_rows(client, ticker_with_features):
+    full = client.get(f"/history?ticker={ticker_with_features}").get_json()["history"]
+    if not full:
+        pytest.skip("no predictions for this ticker")
+    latest = client.get(f"/history?ticker={ticker_with_features}&limit=1").get_json()["history"]
+    assert [r["as_of_date"] for r in latest] == [max(r["as_of_date"] for r in full)]
 
 
 def test_history_requires_ticker(client):
