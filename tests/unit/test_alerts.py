@@ -33,15 +33,20 @@ def _sessions(n: int, start: date = START) -> list[date]:
 
 
 def _reports(
-    assessed: list[str | None], overall: list[str] | None = None, ends: list[date] | None = None
+    assessed: list[str | None],
+    overall: list[str] | None = None,
+    ends: list[date] | None = None,
+    versions: list[str] | None = None,
+    days: list[date] | None = None,
 ) -> pd.DataFrame:
-    days = _sessions(len(assessed))
+    days = days or _sessions(len(assessed))
     return pd.DataFrame(
         {
             "report_date": days,
             "overall_verdict": overall or [a or "ok" for a in assessed],
             "assessed_verdict": assessed,
             "current_end": ends or days,
+            "model_version": versions or ["1"] * len(assessed),
         }
     )
 
@@ -115,6 +120,37 @@ def test_drift_repeated_then_skipped_window_does_not_escalate() -> None:
     assert a is not None and a.severity == "warning"
 
 
+THANKSGIVING = date(2026, 11, 26)  # NYSE closed; the weekday cron still runs
+
+
+def test_drift_holiday_report_neither_adds_nor_breaks_a_run() -> None:
+    """A holiday report re-assesses the previous session's window (not stale: 0 sessions)."""
+    days = [date(2026, 11, 23), date(2026, 11, 24), date(2026, 11, 25), THANKSGIVING]
+    ends = days[:3] + [date(2026, 11, 25)]
+    on_holiday = _one(
+        drift_alerts(_reports(["alert"] * 4, ends=ends, days=days), "m", CFG), "drift"
+    )
+    assert on_holiday.severity == "alert" and on_holiday.observed == 3
+    days2, ends2 = [*days, date(2026, 11, 27)], [*ends, date(2026, 11, 27)]
+    after = _one(drift_alerts(_reports(["alert"] * 5, ends=ends2, days=days2), "m", CFG), "drift")
+    assert after.severity == "alert" and after.observed == 4  # 23, 24, 25, 27: consecutive
+
+
+def test_drift_holiday_does_not_delay_an_episode() -> None:
+    """Alerts on 24, 25, (holiday re-assessing 25), 27 -> sustained on the 27th."""
+    days = [date(2026, 11, 24), date(2026, 11, 25), THANKSGIVING, date(2026, 11, 27)]
+    ends = [date(2026, 11, 24), date(2026, 11, 25), date(2026, 11, 25), date(2026, 11, 27)]
+    a = _one(drift_alerts(_reports(["alert"] * 4, ends=ends, days=days), "m", CFG), "drift")
+    assert a.severity == "alert"
+
+
+def test_drift_run_does_not_carry_across_a_promotion() -> None:
+    """Reports assessed against v1 never count towards v2's run."""
+    reports = _reports(["alert"] * 3, versions=["1", "1", "2"])
+    a = _one(drift_alerts(reports, "m v2", CFG), "drift")
+    assert a.severity == "warning" and a.observed == 1
+
+
 def test_drift_stale_raises_blind_and_still_judges_assessed() -> None:
     reports = _reports(["ok", "ok", "warning"], overall=["ok", "ok", "stale"])
     alerts = drift_alerts(reports, "m", CFG)
@@ -185,13 +221,13 @@ def test_performance_recovered_today_no_alert() -> None:
 def test_calibration_sustained_slope_is_warning_only() -> None:
     s = _series([0.10] * 6, slopes=[1.0] + [1.6] * 5)
     a = _one(performance_alerts(s, BASE, "m", CFG), "calibration")
-    assert a is not None and a.severity == "warning" and "too low" in a.message
+    assert a is not None and a.severity == "warning" and "under-react" in a.message
 
 
 def test_calibration_low_slope_says_too_high() -> None:
     s = _series([0.10] * 5, slopes=[0.4] * 5)
     a = _one(performance_alerts(s, BASE, "m", CFG), "calibration")
-    assert a is not None and "too high" in a.message and a.threshold == 0.6
+    assert a is not None and "over-react" in a.message and a.threshold == 0.6
 
 
 def test_calibration_not_sustained_no_alert() -> None:

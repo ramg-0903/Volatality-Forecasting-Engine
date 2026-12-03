@@ -112,3 +112,22 @@ def test_happy_path_writes_predictions(engine, monkeypatch, _require_model):
     assert "drift_blind" in signals
     # (a flow_failure row from an earlier failed run today is kept: it is history)
     assert set(signals) <= {"drift_blind", "flow_failure"}
+
+
+def test_monitoring_failure_fails_the_daily_run_and_records_both(
+    engine, monkeypatch, _require_model
+):
+    """A failed monitoring subflow fails daily-inference; each flow writes its own row."""
+    from volatility_mlops.flows import monitoring
+
+    _stub_ingestion(monkeypatch)
+    monkeypatch.setattr(daily, "quality_gate", lambda start, end, run_date: None)
+
+    def _boom(as_of_date):
+        raise RuntimeError("injected monitoring failure")
+
+    monkeypatch.setattr(monitoring, "drift_step", _boom)
+    with pytest.raises(RuntimeError, match="injected monitoring failure"):
+        daily.daily_inference()
+    failures = {(s, sev) for sig, s, sev in _alerts_today(engine) if sig == "flow_failure"}
+    assert {("daily-monitoring", "alert"), ("daily-inference", "alert")} <= failures

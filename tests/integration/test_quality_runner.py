@@ -63,3 +63,30 @@ def test_a_window_includes_the_session_before_it(engine):
     assert sorted(set(window["trade_date"])) == [previous, latest]
     # ...so a one-day window still yields one return per ticker, not none.
     assert _log_returns(window).notna().sum() == window["ticker"].nunique()
+
+
+def test_staleness_is_judged_as_of_the_run_date(engine):
+    """A replayed date is not stale just because the replay runs later (Day 24 demo)."""
+    with engine.connect() as conn:
+        latest = conn.execute(text("SELECT max(trade_date) FROM raw_ohlcv")).scalar_one()
+        max_id = conn.execute(
+            text("SELECT coalesce(max(id), 0) FROM data_quality_results")
+        ).scalar_one()
+    try:
+        fresh = run_quality_checks(
+            engine, start=latest, end=latest, run_date=latest, raise_on_error=False
+        )
+        late = run_quality_checks(
+            engine,
+            start=latest,
+            end=latest,
+            run_date=date.fromordinal(latest.toordinal() + 30),
+            raise_on_error=False,
+        )
+    finally:
+        with engine.begin() as conn:  # remove exactly the rows this test wrote
+            conn.execute(text("DELETE FROM data_quality_results WHERE id > :i"), {"i": max_id})
+    (s_fresh,) = [r for r in fresh if r.check_name == "staleness"]
+    (s_late,) = [r for r in late if r.check_name == "staleness"]
+    assert s_fresh.passed and s_fresh.observed_value == 0
+    assert not s_late.passed and s_late.observed_value == 30

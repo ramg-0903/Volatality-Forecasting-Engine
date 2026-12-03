@@ -408,7 +408,7 @@ def write_predictions_step(as_of_date: date | None) -> int:
     return write_predictions(get_engine(), model, info, as_of_date)
 
 
-@flow(name="daily-inference", on_failure=[record_failure_hook])
+@flow(name="daily-inference", on_failure=[record_failure_hook], on_crashed=[record_failure_hook])
 def daily_inference(as_of_date: date | None = None, lookback_days: int | None = None) -> int:
     """Run the daily path end to end; returns the number of predictions written."""
     config = load_flows_config()

@@ -52,10 +52,15 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from volatility_mlops.db.engine import get_engine
-from volatility_mlops.models.registry import get_production_info, model_validation_mae
+from volatility_mlops.features.target import HORIZON
+from volatility_mlops.models.registry import (
+    get_production_info,
+    get_version_info,
+    model_validation_mae,
+)
 from volatility_mlops.monitoring.performance import load_performance_config
 from volatility_mlops.quality.runner import load_quality_config
-from volatility_mlops.trading_calendar import trading_days
+from volatility_mlops.trading_calendar import add_trading_days
 
 log = logging.getLogger(__name__)
 
@@ -115,10 +120,17 @@ def drift_alerts(reports: pd.DataFrame, subject: str, config: AlertConfig) -> li
 
     Args:
         reports: Drift reports with ``report_date``, ``overall_verdict``,
-            ``assessed_verdict`` (``None`` when nothing was assessed) and ``current_end``,
-            for report dates up to and including the as-of date. The latest row is today's report.
-        subject: What the alert is about (the Production model version).
+            ``assessed_verdict`` (``None`` when nothing was assessed), ``current_end`` and
+            ``model_version``, for report dates up to and including the as-of date. The
+            latest row is today's report.
+        subject: What the alert is about (the model version).
         config: Alert thresholds.
+
+    "Sustained" counts consecutive trading sessions of NEW data assessed against the SAME
+    model version: reports are collapsed to one per window end (the latest), so a report
+    filed on a holiday or by a stalled feed -- which re-assesses the previous session's
+    window -- neither adds a session nor breaks the run, and reports assessed against a
+    different version (before a promotion) never count.
 
     Returns:
         At most one ``drift_blind`` and one ``drift`` alert.
@@ -144,15 +156,8 @@ def drift_alerts(reports: pd.DataFrame, subject: str, config: AlertConfig) -> li
         return out
 
     n = config.drift_sustained_sessions
-    last = reports.tail(n)
-    ends = sorted(set(last["current_end"].dropna()))
-    sustained = (
-        len(last) == n
-        and (last["assessed_verdict"] == "alert").all()
-        and len(ends) == n
-        and len(trading_days(ends[0], ends[-1])) == n  # n consecutive sessions of new data
-    )
-    streak = int((last["assessed_verdict"] == "alert").iloc[::-1].cummin().sum())
+    streak = _alert_sessions(reports, today)
+    sustained = streak >= n
     out.append(
         Alert(
             "drift",
@@ -171,6 +176,20 @@ def drift_alerts(reports: pd.DataFrame, subject: str, config: AlertConfig) -> li
         )
     )
     return out
+
+
+def _alert_sessions(reports: pd.DataFrame, today: pd.Series) -> int:
+    """Consecutive trading sessions, ending at today's window, assessed 'alert'."""
+    same = reports[reports["model_version"] == today["model_version"]]
+    by_end = same.dropna(subset=["current_end"]).groupby("current_end").last()
+    streak, after = 0, None
+    for end, row in by_end.sort_index(ascending=False).iterrows():
+        if row["assessed_verdict"] != "alert":
+            break
+        if after is not None and add_trading_days(end, 1) != after:
+            break  # a session of data is missing: the run is broken
+        streak, after = streak + 1, end
+    return streak
 
 
 def _streak(flags: pd.Series) -> int:
@@ -232,6 +251,11 @@ def performance_alerts(
 
     slope = series["mz_slope"].astype(float)
     outside = (slope < config.slope_low) | (slope > config.slope_high)
+    direction = (
+        "under-react (realized vol moves more than they do)"
+        if slope.iloc[-1] > 1
+        else "over-react (realized vol moves less than they do)"
+    )
     slope_streak = _streak(outside)
     if slope_streak >= config.slope_sustained_points:
         out.append(
@@ -241,8 +265,8 @@ def performance_alerts(
                 "warning",
                 f"Mincer-Zarnowitz slope {slope.iloc[-1]:.2f} outside "
                 f"[{config.slope_low}, {config.slope_high}] for {slope_streak} consecutive "
-                f"points through {latest['metric_date']}: forecasts are systematically "
-                f"{'too low' if slope.iloc[-1] > 1 else 'too high'}",
+                f"points through {latest['metric_date']}: forecasts "
+                f"{direction}",
                 observed=float(slope.iloc[-1]),
                 threshold=config.slope_high if slope.iloc[-1] > 1 else config.slope_low,
             )
@@ -346,8 +370,13 @@ def record_flow_failure(engine: Engine, flow_name: str, run_date: date, message:
         conn.execute(_UPSERT_ALERT, [_record(run_date, alert)])
 
 
-def _drift_reports(engine: Engine, as_of: date, n: int) -> pd.DataFrame:
-    """The last ``n`` drift reports up to ``as_of`` -- or none, if ``as_of`` has no report.
+#: Reports read back for the "sustained" run; generous, since holiday and stalled-feed
+#: reports repeat a window end and are collapsed (alerts.drift_alerts).
+_DRIFT_LOOKBACK_REPORTS = 60
+
+
+def _drift_reports(engine: Engine, as_of: date) -> pd.DataFrame:
+    """Recent drift reports up to ``as_of`` -- or none, if ``as_of`` has no report.
 
     Drift is judged only on the date's own report: when the drift step did not run (the
     flow halted earlier), yesterday's verdict must not be re-filed under today's date.
@@ -355,14 +384,15 @@ def _drift_reports(engine: Engine, as_of: date, n: int) -> pd.DataFrame:
     df = pd.read_sql(
         text(
             """
-            SELECT report_date, overall_verdict, drift_stats->>'assessed_verdict'
-                   AS assessed_verdict, current_end
+            SELECT report_date, overall_verdict, current_end,
+                   drift_stats->>'assessed_verdict' AS assessed_verdict,
+                   drift_stats->>'model_version' AS model_version
             FROM drift_reports WHERE report_date <= :as_of
             ORDER BY report_date DESC LIMIT :n
             """
         ),
         engine,
-        params={"as_of": as_of, "n": n},
+        params={"as_of": as_of, "n": _DRIFT_LOOKBACK_REPORTS},
     )
     for col in ("report_date", "current_end"):
         df[col] = pd.to_datetime(df[col]).dt.date
@@ -370,6 +400,13 @@ def _drift_reports(engine: Engine, as_of: date, n: int) -> pd.DataFrame:
 
 
 def _live_series(engine: Engine, info: dict[str, Any], as_of: date) -> pd.DataFrame:
+    """The version's live rolling points that EXISTED on ``as_of``.
+
+    A point dated ``metric_date`` M closes a window of forecasts made up to M, so it can
+    only be computed once M's forecast is scored, ``HORIZON`` sessions later. Keeping only
+    points with M + HORIZON <= as_of makes re-evaluating a past date see what that date
+    saw, not outcomes that arrived afterwards.
+    """
     df = pd.read_sql(
         text(
             """
@@ -383,19 +420,21 @@ def _live_series(engine: Engine, info: dict[str, Any], as_of: date) -> pd.DataFr
         params={"name": info["name"], "version": str(info["version"]), "as_of": as_of},
     )
     df["metric_date"] = pd.to_datetime(df["metric_date"]).dt.date
-    return df
+    matured = [add_trading_days(m, HORIZON) <= as_of for m in df["metric_date"]]
+    return df[matured].reset_index(drop=True)
 
 
-def _resolved_live_dates(engine: Engine, info: dict[str, Any]) -> int:
+def _resolved_live_dates(engine: Engine, info: dict[str, Any], as_of: date) -> int:
     with engine.connect() as conn:
         return int(
             conn.execute(
                 text(
                     "SELECT count(DISTINCT p.as_of_date) FROM prediction_outcomes o "
                     "JOIN predictions p USING (prediction_id) WHERE p.source = 'live' "
-                    "AND p.model_name = :name AND p.model_version = :version"
+                    "AND p.model_name = :name AND p.model_version = :version "
+                    "AND p.resolves_on <= :as_of"
                 ),
-                {"name": info["name"], "version": str(info["version"])},
+                {"name": info["name"], "version": str(info["version"]), "as_of": as_of},
             ).scalar_one()
         )
 
@@ -419,21 +458,28 @@ def evaluate_alerts(
 ) -> dict[str, Any]:
     """Evaluate every rule for ``as_of`` and write the resulting alert rows.
 
+    The model version judged is the one the date's drift report was assessed against
+    (the version in Production when that day's monitoring ran), so re-evaluating a date
+    after a promotion still judges the model that was live on it. Without a report for
+    the date, it is the current Production version.
+
     Returns:
-        A summary: the alerts written and the accuracy status of the Production version
+        A summary: the alerts written and the accuracy status of that version
         (``measurable``, or why not: no Production model, no baseline, or k/N dates).
     """
     cfg = config or load_alert_config()
     alerts: list[Alert] = []
+    reports = _drift_reports(engine, as_of)
     info = get_production_info()
+    version_on_date = None if reports.empty else reports.iloc[0]["model_version"]
+    if info and version_on_date and str(version_on_date) != str(info["version"]):
+        info = get_version_info(str(version_on_date))
     status: str
     if not info:
         status = "no Production model"
     else:
         subject = f"{info['name']} v{info['version']}"
-        alerts += drift_alerts(
-            _drift_reports(engine, as_of, cfg.drift_sustained_sessions), subject, cfg
-        )
+        alerts += drift_alerts(reports, subject, cfg)
         baseline = model_validation_mae(info)
         series = _live_series(engine, info, as_of)
         if baseline is None:
@@ -442,7 +488,7 @@ def evaluate_alerts(
             needed = load_performance_config().rolling_window_days
             status = (
                 f"{subject}: not yet measurable "
-                f"({_resolved_live_dates(engine, info)}/{needed} live dates resolved)"
+                f"({_resolved_live_dates(engine, info, as_of)}/{needed} live dates resolved)"
             )
         else:
             status = "measurable"

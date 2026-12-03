@@ -13,6 +13,7 @@ Run as a module to (re)register and promote the production model::
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -47,6 +48,9 @@ from volatility_mlops.validation.splitter import load_validation_config, walk_fo
 # repo_root/src/volatility_mlops/models/registry.py -> parents[3] == repo root
 MODEL_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "model.yml"
 _EXPERIMENT = "volatility-registry"
+# Environment override of model.yml's registered_model_name. Used by the drift-injection
+# demo so it reads and writes a copy of the model, never the real registry entry.
+MODEL_NAME_ENV = "REGISTERED_MODEL_NAME"
 # Model-version tag: last labelled training trade_date (ISO), see model_train_end().
 TRAIN_END_TAG = "train_end"
 # Model-version tag: mean walk-forward validation MAE, see model_validation_mae().
@@ -62,10 +66,14 @@ class ModelConfig:
 
 
 def load_model_config(path: Path = MODEL_CONFIG_PATH) -> ModelConfig:
-    """Load the registered model name and hyperparameters from ``model.yml``."""
+    """Load the registered model name and hyperparameters from ``model.yml``.
+
+    ``REGISTERED_MODEL_NAME`` in the environment, when set, replaces the configured name
+    (the drift demo points every step at its own copy of the model this way).
+    """
     data = yaml.safe_load(path.read_text())
     return ModelConfig(
-        registered_model_name=data["registered_model_name"],
+        registered_model_name=os.environ.get(MODEL_NAME_ENV) or data["registered_model_name"],
         best_params=dict(data["best_params"]),
     )
 
@@ -254,6 +262,20 @@ def load_production_model(model_name: str | None = None) -> PyFuncModel:
     configure_mlflow()
     name = model_name or load_model_config().registered_model_name
     return mlflow.pyfunc.load_model(f"models:/{name}/Production")
+
+
+def get_version_info(version: str, model_name: str | None = None) -> dict[str, Any]:
+    """Return version/stage/run/tags of one registered version (same shape as below)."""
+    configure_mlflow()
+    name = model_name or load_model_config().registered_model_name
+    v = MlflowClient().get_model_version(name, version)
+    return {
+        "name": name,
+        "version": v.version,
+        "stage": v.current_stage,
+        "run_id": v.run_id,
+        "tags": dict(v.tags),
+    }
 
 
 def get_production_info(model_name: str | None = None) -> dict[str, Any]:

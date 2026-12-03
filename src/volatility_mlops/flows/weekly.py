@@ -341,7 +341,7 @@ def _notify(decision: PromotionDecision, challenger_version: int) -> None:  # pr
     print(f"weekly-retrain: challenger v{challenger_version} {verb} -- {decision.reason}")
 
 
-@flow(name="weekly-retrain", on_failure=[record_failure_hook])
+@flow(name="weekly-retrain", on_failure=[record_failure_hook], on_crashed=[record_failure_hook])
 def weekly_retrain(as_of_date: date | None = None) -> dict[str, Any]:  # noqa: ARG001
     """Run the weekly retrain + promotion gate end to end; returns the decision summary."""
     rebuild_features_step()

@@ -39,7 +39,10 @@ log = logging.getLogger(__name__)
 
 
 def record_failure_hook(flow: Any, flow_run: Any, state: Any) -> None:  # noqa: ANN401
-    """Prefect ``on_failure`` hook: write a ``flow_failure`` alert, then the date's alerts.
+    """Prefect ``on_failure``/``on_crashed`` hook: a ``flow_failure`` alert, then the date's alerts.
+
+    Crashed covers a run killed from outside (SIGTERM, a dead worker), which ``on_failure``
+    does not see. A cancelled run is a deliberate operator action and is not an alert.
 
     The failure row needs only the database. Evaluating the other rules afterwards is
     best effort (it surfaces e.g. the data-quality failure that halted the run), and its
@@ -85,7 +88,7 @@ def alerts_step(as_of_date: date) -> dict[str, Any]:
     }
 
 
-@flow(name="daily-monitoring", on_failure=[record_failure_hook])
+@flow(name="daily-monitoring", on_failure=[record_failure_hook], on_crashed=[record_failure_hook])
 def daily_monitoring(as_of_date: date | None = None) -> dict[str, Any]:
     """Run drift -> resolve -> metrics -> alerts for one date; returns a summary."""
     as_of = as_of_date or date.today()
