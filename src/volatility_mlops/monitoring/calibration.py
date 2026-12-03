@@ -6,8 +6,9 @@ conditions persist for months. Fixed textbook bands (0.10 / 0.25) therefore fire
 every normal day. Instead, each model's thresholds are learned from its own training
 history:
 
-1. Draw ``calibration_windows`` random 21-trading-day windows from the training period
-   ("normal" history, where by definition the model was not facing unseen data).
+1. Take EVERY 21-trading-day window of the training period ("normal" history, where by
+   definition the model was not facing unseen data) -- no sampling, so the thresholds
+   depend only on the data, not on a random seed.
 2. For every monitored column, compute PSI and the out-of-training-range share of each
    window against the frozen reference.
 3. Keep PSI only for columns where it carries signal: if a column's *median* PSI over
@@ -32,12 +33,11 @@ Limits, stated plainly:
   2021-10, 2022-26 alerts on ~45% of windows (rate hikes, an inverted curve -- arguably
   real regime change); calibrated to 2023-05, 2023-26 alerts on 0-3%. There is no single
   honest "out-of-sample false-alarm rate" to quote.
-- With ~1000 heavily overlapping windows the joint quantiles land near 0.99 (warning) and
+- With every (heavily overlapping) window the joint quantiles land near 0.99 (warning) and
   0.999 (alert), so an alert threshold is roughly the worst episode in training: "alert"
   means "beyond anything the model was trained on". Some alert thresholds sit at the
   maximum PSI attainable with ``psi_bins`` bins (or a range share of 1.0) and cannot trip
-  on their own; for a few columns warning and alert differ by less than one row. The
-  thresholds also move slightly with ``calibration_seed`` (which windows are drawn).
+  on their own; for a few columns warning and alert differ by less than one row.
 - Forecast drift is weak. ``predicted_vol``'s PSI saturates, so it is range-checked
   only, and a tree model cannot extrapolate: even tripled volatility inputs move ~2% of
   forecasts out of the training range. Input drift is caught by the feature columns, not
@@ -152,10 +152,10 @@ def calibrate_drift(
             ``predicted_vol``, the model's own forecasts on those rows).
         reference: The frozen reference sample with the same ``columns``.
         columns: Monitored columns.
-        config: Drift parameters (window length, number of windows, targets, ...).
+        config: Drift parameters (window length, targets, ...).
 
     Returns:
-        The calibration, deterministic for a given input and ``calibration_seed``.
+        The calibration, a deterministic function of its inputs.
 
     Raises:
         ValueError: If the history is shorter than one current window.
@@ -168,10 +168,7 @@ def calibrate_drift(
     if n_starts < 1:
         raise ValueError(f"history has {len(dates)} dates; need at least {window}")
 
-    rng = np.random.default_rng(config.calibration_seed)
-    starts = np.sort(
-        rng.choice(n_starts, size=min(config.calibration_windows, n_starts), replace=False)
-    )
+    starts = np.arange(n_starts)  # every window: no sampling, no seed
 
     low = {c: float(np.nanquantile(reference[c], config.range_quantile_low)) for c in columns}
     high = {c: float(np.nanquantile(reference[c], config.range_quantile_high)) for c in columns}

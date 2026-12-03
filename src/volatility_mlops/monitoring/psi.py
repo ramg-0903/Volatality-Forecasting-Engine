@@ -32,8 +32,6 @@ class DriftConfig:
     min_coverage: float
     psi_bins: int
     exclude_groups: tuple[str, ...]
-    calibration_windows: int
-    calibration_seed: int
     psi_saturation_median: float
     range_quantile_low: float
     range_quantile_high: float
@@ -51,8 +49,6 @@ def load_drift_config(path: Path = DRIFT_CONFIG_PATH) -> DriftConfig:
         min_coverage=float(data["min_coverage"]),
         psi_bins=int(data["psi_bins"]),
         exclude_groups=tuple(data.get("exclude_groups", [])),
-        calibration_windows=int(data["calibration_windows"]),
-        calibration_seed=int(data["calibration_seed"]),
         psi_saturation_median=float(data["psi_saturation_median"]),
         range_quantile_low=float(data["range_quantile_low"]),
         range_quantile_high=float(data["range_quantile_high"]),

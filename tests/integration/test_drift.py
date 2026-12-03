@@ -164,8 +164,8 @@ def test_a_drift_config_that_no_longer_matches_the_calibration_is_refused(
 
 def test_training_history_does_not_alert(baseline):
     # In-sample (the thresholds were learned on this history), but the regression test for
-    # the old design, which said "alert" on 100% of these windows. The out-of-sample rate,
-    # measured once on a 2023-2026 holdout, is in docs/decisions.md.
+    # the old design, which said "alert" on 100% of these windows. On later data the rate
+    # depends heavily on the period (docs/decisions.md, Batch 7), so no out-of-sample bar.
     panel, reference, calibration = baseline
     verdicts = _verdicts(_history_windows(panel, 200), reference, calibration)
     assert (verdicts == "alert").mean() <= 0.05
@@ -179,7 +179,7 @@ def test_injected_shifts_are_caught(baseline):
         for c in calibration.monitored_columns
         if c.startswith("log_") and "vix" not in c and "index" not in c
     ]
-    # x3: 82% alert / 95% flagged on 400 windows, 78% / 89% on these 150 (the windows are
+    # x3: 79% alert / 93% flagged on 400 windows, 76% / 89% on these 150 (the windows are
     # fixed by the seed, so this is deterministic); x10: 100% alert. The bars leave margin
     # for that sample-to-sample spread and still fail on any real loss of power.
     windows = _history_windows(panel, 150)

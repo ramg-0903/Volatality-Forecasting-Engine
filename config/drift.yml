@@ -14,8 +14,8 @@
 #     reference. This is the risk that matters for a tree model, which cannot
 #     extrapolate beyond the values it was trained on.
 #
-# Thresholds are NOT fixed numbers: they are learned per column from
-# `calibration_windows` random historical 21-day windows (spec 10.4: "calibrate against
+# Thresholds are NOT fixed numbers: they are learned per column from EVERY historical
+# 21-day window of the model's training period (spec 10.4: "calibrate against
 # your own historical data"), jointly, so that across normal history only
 # `warning_false_alarm_rate` of windows trip ANY column at warning level and
 # `alert_false_alarm_rate` at alert level. They are stored with each model's reference.
@@ -30,8 +30,6 @@ psi_bins: 10                   # reference quantile bins (deciles) for the PSI h
 
 exclude_groups: [calendar]     # dow/month: a 21-day window covers 1-2 of 12 months -> always "drifts"
 
-calibration_windows: 1000      # historical 21-day windows used to learn normal behaviour
-calibration_seed: 0            # windows are drawn deterministically
 psi_saturation_median: 0.6     # columns whose normal-history median PSI exceeds this are range-checked only
 range_quantile_low: 0.005      # the "training range" of a column: its 0.5th..99.5th percentile
 range_quantile_high: 0.995
