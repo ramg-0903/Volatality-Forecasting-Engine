@@ -59,12 +59,13 @@ from volatility_mlops.models.registry import (
     model_validation_mae,
 )
 from volatility_mlops.monitoring.performance import load_performance_config
+from volatility_mlops.paths import CONFIG_DIR
 from volatility_mlops.quality.runner import load_quality_config
 from volatility_mlops.trading_calendar import add_trading_days
 
 log = logging.getLogger(__name__)
 
-ALERTS_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "alerts.yml"
+ALERTS_CONFIG_PATH = CONFIG_DIR / "alerts.yml"
 
 #: Signals written by :func:`evaluate_alerts`; ``flow_failure`` is written by the hook.
 EVALUATED_SIGNALS = ("drift", "drift_blind", "performance", "calibration", "data_quality")

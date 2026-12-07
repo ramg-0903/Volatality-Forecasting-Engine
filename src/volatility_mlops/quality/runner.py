@@ -25,11 +25,11 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from volatility_mlops.db.engine import get_engine
+from volatility_mlops.paths import CONFIG_DIR
 from volatility_mlops.quality import checks as C
 from volatility_mlops.quality.base import CheckResult, Severity
 
-# repo_root/src/volatility_mlops/quality/runner.py -> parents[3] == repo root
-QUALITY_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "quality.yml"
+QUALITY_CONFIG_PATH = CONFIG_DIR / "quality.yml"
 
 
 class QualityGateError(RuntimeError):

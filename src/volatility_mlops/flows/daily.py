@@ -64,13 +64,13 @@ from volatility_mlops.models.registry import (
     load_production_model,
     model_train_end,
 )
+from volatility_mlops.paths import CONFIG_DIR
 from volatility_mlops.quality.runner import run_quality_checks
 from volatility_mlops.trading_calendar import add_trading_days, is_trading_day
 
 log = logging.getLogger(__name__)
 
-# repo_root/src/volatility_mlops/flows/daily.py -> parents[3] == repo root
-FLOWS_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "flows.yml"
+FLOWS_CONFIG_PATH = CONFIG_DIR / "flows.yml"
 
 
 @dataclass(frozen=True)

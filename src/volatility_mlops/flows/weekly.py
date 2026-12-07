@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import argparse
 from datetime import date
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -70,11 +69,12 @@ from volatility_mlops.models.promotion import (
 )
 from volatility_mlops.models.registry import load_model_config, register_pipeline
 from volatility_mlops.models.tracking import configure_mlflow
+from volatility_mlops.paths import CONFIG_DIR
 from volatility_mlops.validation.splitter import load_validation_config, walk_forward_folds
 
-# repo_root/src/volatility_mlops/flows/weekly.py -> parents[3] == repo root
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-GOLDEN_BATCH_PATH = _REPO_ROOT / "tests" / "fixtures" / "golden_batch.csv"
+# The promotion gate's smoke-test input. It lives in config/ (not tests/) because the
+# production retrain reads it, and config/ is what the Docker image ships.
+GOLDEN_BATCH_PATH = CONFIG_DIR / "golden_batch.csv"
 
 # HistGradientBoosting hyperparameters and their types, for coercing MLflow run
 # params (which come back as strings) into the champion configuration.

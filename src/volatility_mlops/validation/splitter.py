@@ -25,8 +25,9 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-# repo_root/src/volatility_mlops/validation/splitter.py -> parents[3] == repo root
-VALIDATION_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "validation.yml"
+from volatility_mlops.paths import CONFIG_DIR
+
+VALIDATION_CONFIG_PATH = CONFIG_DIR / "validation.yml"
 
 
 @dataclass(frozen=True)

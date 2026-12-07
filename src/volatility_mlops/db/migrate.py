@@ -24,9 +24,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from volatility_mlops.db.engine import get_engine
-
-# repo_root/src/volatility_mlops/db/migrate.py -> parents[3] == repo root
-MIGRATIONS_DIR = Path(__file__).resolve().parents[3] / "db" / "migrations"
+from volatility_mlops.paths import MIGRATIONS_DIR
 
 _BOOKKEEPING_DDL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (

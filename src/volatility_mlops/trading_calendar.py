@@ -43,7 +43,9 @@ from pandas.tseries.holiday import (
 )
 from pandas.tseries.offsets import CustomBusinessDay
 
-CALENDAR_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "calendar.yml"
+from volatility_mlops.paths import CONFIG_DIR
+
+CALENDAR_CONFIG_PATH = CONFIG_DIR / "calendar.yml"
 
 # Regular holidays are generated up to this date; past it every weekday would look open.
 _RULES_END = date(2100, 12, 31)

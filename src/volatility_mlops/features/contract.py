@@ -12,8 +12,9 @@ from pathlib import Path
 
 import yaml
 
-# repo_root/src/volatility_mlops/features/contract.py -> parents[3] == repo root
-CONTRACT_PATH = Path(__file__).resolve().parents[3] / "config" / "feature_contract.yml"
+from volatility_mlops.paths import CONFIG_DIR
+
+CONTRACT_PATH = CONFIG_DIR / "feature_contract.yml"
 
 
 @dataclass(frozen=True)

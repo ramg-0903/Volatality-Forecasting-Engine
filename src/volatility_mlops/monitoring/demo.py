@@ -61,6 +61,7 @@ from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine, make_url
 
+from volatility_mlops.paths import ARTIFACTS_DIR
 from volatility_mlops.trading_calendar import add_trading_days
 
 DEMO_DB = "volatility_demo"
@@ -72,7 +73,7 @@ LOOKBACK = 63  # sessions used to measure each ticker's "normal" level
 SOURCE = "synthetic-demo"
 # Where the weekly retrain logs runs (models/challenger.py, models/registry.py).
 RETRAIN_EXPERIMENTS = ("volatility-challenger-search", "volatility-registry")
-STATE_PATH = Path(__file__).resolve().parents[3] / "artifacts" / "demo" / "state.json"
+STATE_PATH = ARTIFACTS_DIR / "demo" / "state.json"
 
 
 # --------------------------------------------------------------------------------------

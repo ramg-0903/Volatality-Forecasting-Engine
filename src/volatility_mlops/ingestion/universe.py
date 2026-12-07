@@ -21,9 +21,9 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from volatility_mlops.db.engine import get_engine
+from volatility_mlops.paths import CONFIG_DIR
 
-# repo_root/src/volatility_mlops/ingestion/universe.py -> parents[3] == repo root
-UNIVERSE_PATH = Path(__file__).resolve().parents[3] / "config" / "universe.yml"
+UNIVERSE_PATH = CONFIG_DIR / "universe.yml"
 
 _UPSERT_TICKER = text(
     """

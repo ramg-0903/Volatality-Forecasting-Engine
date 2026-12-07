@@ -43,10 +43,10 @@ from volatility_mlops.monitoring.reference import (
     log_calibration,
     log_reference_sample,
 )
+from volatility_mlops.paths import CONFIG_DIR
 from volatility_mlops.validation.splitter import load_validation_config, walk_forward_folds
 
-# repo_root/src/volatility_mlops/models/registry.py -> parents[3] == repo root
-MODEL_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "model.yml"
+MODEL_CONFIG_PATH = CONFIG_DIR / "model.yml"
 _EXPERIMENT = "volatility-registry"
 # Environment override of model.yml's registered_model_name. Used by the drift-injection
 # demo so it reads and writes a copy of the model, never the real registry entry.

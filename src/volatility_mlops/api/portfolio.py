@@ -32,9 +32,9 @@ from sqlalchemy.engine import Engine
 from volatility_mlops.api.errors import ApiError
 from volatility_mlops.api.model_holder import ModelHolder
 from volatility_mlops.api.service import predict_volatility
+from volatility_mlops.paths import CONFIG_DIR
 
-# repo_root/src/volatility_mlops/api/portfolio.py -> parents[3] == repo root
-SERVING_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "serving.yml"
+SERVING_CONFIG_PATH = CONFIG_DIR / "serving.yml"
 
 
 @dataclass(frozen=True)
