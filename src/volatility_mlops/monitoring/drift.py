@@ -45,12 +45,12 @@ from volatility_mlops.models.registry import get_production_info, load_productio
 from volatility_mlops.monitoring.calibration import PREDICTION_COLUMN, assess_drift
 from volatility_mlops.monitoring.psi import load_drift_config, window_statistics
 from volatility_mlops.monitoring.reference import load_drift_baseline
+from volatility_mlops.paths import ARTIFACTS_DIR
 from volatility_mlops.trading_calendar import trading_days
 
 log = logging.getLogger(__name__)
 
-# repo_root/src/volatility_mlops/monitoring/drift.py -> parents[3] == repo root
-ARTIFACT_DIR = Path(__file__).resolve().parents[3] / "artifacts" / "drift"
+ARTIFACT_DIR = ARTIFACTS_DIR / "drift"
 
 
 def build_current_window(

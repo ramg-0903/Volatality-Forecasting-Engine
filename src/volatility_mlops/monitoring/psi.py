@@ -21,7 +21,9 @@ import numpy.typing as npt
 import pandas as pd
 import yaml
 
-DRIFT_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "drift.yml"
+from volatility_mlops.paths import CONFIG_DIR
+
+DRIFT_CONFIG_PATH = CONFIG_DIR / "drift.yml"
 
 
 @dataclass(frozen=True)

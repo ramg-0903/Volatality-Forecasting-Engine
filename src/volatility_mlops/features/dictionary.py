@@ -10,12 +10,10 @@ Run as a module::
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from volatility_mlops.features.contract import CONTRACT_PATH, load_feature_contract
+from volatility_mlops.paths import ASSETS_DIR
 
-# repo_root/src/volatility_mlops/features/dictionary.py -> parents[3] == repo root
-OUTPUT_PATH = Path(__file__).resolve().parents[3] / "assets" / "feature_dictionary.md"
+OUTPUT_PATH = ASSETS_DIR / "feature_dictionary.md"
 
 
 def render_dictionary() -> str:

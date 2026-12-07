@@ -49,35 +49,43 @@ def latest_feature_rows(
     tickers: list[str],
     feature_cols: list[str],
     as_of_date: date | None = None,
-) -> pd.DataFrame:
-    """Load the most recent feature row per ticker, as of ``as_of_date`` if given.
+) -> tuple[date | None, pd.DataFrame]:
+    """Load the feature rows of the latest feature date (on or before ``as_of_date``).
+
+    The same rule as the daily flow's batch (``flows/daily.write_predictions``): every
+    ticker is forecast from ONE date -- the newest ``trade_date`` in ``features``, capped
+    at ``as_of_date``. A ticker with no row on that date is absent from the result; it is
+    never given an older row, which would silently be a forecast as of a different day.
 
     Args:
         engine: Application database engine.
         tickers: Tickers to fetch (already validated against the universe).
         feature_cols: Feature columns the model expects, in contract order.
-        as_of_date: Upper bound (inclusive) on ``trade_date``. ``None`` takes each
-            ticker's latest available row.
+        as_of_date: Upper bound (inclusive) on the feature date. ``None`` takes the
+            latest date in the table. A weekend/holiday resolves to the session before.
 
     Returns:
-        One row per ticker found, with ``ticker``, ``trade_date``, and the feature
-        columns. Tickers with no matching row are simply absent.
+        ``(feature_date, rows)``: the resolved date (``None`` if there are no features on
+        or before ``as_of_date``) and one row per ticker found on it, with ``ticker``,
+        ``trade_date`` and the feature columns.
     """
+    with engine.connect() as conn:
+        feature_date = conn.execute(
+            text("SELECT max(trade_date) FROM features WHERE trade_date <= :as_of"),
+            {"as_of": as_of_date or date.max},
+        ).scalar()
     cols = ", ".join(["ticker", "trade_date", *feature_cols])
-    clause = "WHERE ticker IN :tickers"
-    params: dict[str, object] = {"tickers": tuple(tickers)}
-    if as_of_date is not None:
-        clause += " AND trade_date <= :as_of"
-        params["as_of"] = as_of_date
-    # DISTINCT ON (ticker) with ORDER BY ticker, trade_date DESC -> newest row per ticker.
     query = text(
-        f"SELECT DISTINCT ON (ticker) {cols} FROM features "
-        f"{clause} ORDER BY ticker, trade_date DESC"
+        f"SELECT {cols} FROM features WHERE ticker IN :tickers AND trade_date = :day"
     ).bindparams(bindparam("tickers", expanding=True))
-    # pandas-stubs types `params` narrowly and rejects the expanding tuple bind.
-    df = pd.read_sql(query, engine, params=params, parse_dates=["trade_date"])  # type: ignore[arg-type]
+    df = pd.read_sql(
+        query,
+        engine,
+        params={"tickers": tuple(tickers), "day": feature_date},
+        parse_dates=["trade_date"],
+    )
     df["trade_date"] = df["trade_date"].dt.date
-    return df
+    return feature_date, df
 
 
 def predict_volatility(
@@ -92,14 +100,15 @@ def predict_volatility(
         engine: Application database engine.
         holder: The loaded Production model holder.
         tickers: Requested tickers (upper-cased by the route).
-        as_of_date: Optional as-of date; defaults to each ticker's latest features.
+        as_of_date: Optional as-of date; defaults to the latest feature date. Every
+            ticker is forecast from the same (latest on or before as-of) feature date.
 
     Returns:
         One dict per ticker, in request order, with the forecast and model stamp.
 
     Raises:
         ApiError: 503 if no model is loaded, 400 for unknown tickers, 422 if a known
-            ticker has no feature row at the requested date.
+            ticker has no feature row on the resolved feature date.
     """
     if holder.model is None:
         raise ApiError(503, "No Production model is loaded.")
@@ -110,16 +119,17 @@ def predict_volatility(
         raise ApiError(400, "Unknown ticker(s).", {"unknown_tickers": unknown})
 
     feature_cols = load_feature_contract().feature_names()
-    rows = latest_feature_rows(engine, tickers, feature_cols, as_of_date)
+    feature_date, rows = latest_feature_rows(engine, tickers, feature_cols, as_of_date)
 
     missing = sorted(set(tickers) - set(rows["ticker"]))
     if missing:
         raise ApiError(
             422,
-            "No feature rows available for ticker(s) at the requested date.",
+            "No feature row for ticker(s) on the feature date (no older row is used).",
             {
                 "missing_tickers": missing,
                 "as_of_date": as_of_date.isoformat() if as_of_date else None,
+                "feature_date": feature_date.isoformat() if feature_date else None,
             },
         )
 

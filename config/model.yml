@@ -1,5 +1,7 @@
 # Production model configuration (build-plan section 7.4).
 # registered_model_name is the registry entry the serving layer loads by stage.
+# The REGISTERED_MODEL_NAME environment variable overrides it (only the drift demo,
+# `make demo-drift`, sets it, to work on a copy of the model).
 # best_params are the Day-14 walk-forward search winner; re-running
 # `make challenger` refreshes which config wins.
 registered_model_name: volatility-challenger

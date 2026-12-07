@@ -2,7 +2,7 @@ COMPOSE := docker compose
 PYTHON   := python3
 
 .DEFAULT_GOAL := help
-.PHONY: help env install lock up down logs ps restart test lint fmt typecheck migrate seed ingest ingest-macro backfill quality features data-dictionary baselines challenger register serve flow-daily flow-weekly drift backfill-predictions resolve performance notebook db-shell mlflow-open clean
+.PHONY: help env install lock up down logs ps restart test lint fmt typecheck migrate seed ingest ingest-macro backfill quality features data-dictionary baselines challenger register serve flow-daily flow-weekly drift backfill-predictions resolve performance alerts monitor demo-drift demo-drift-clean notebook db-shell mlflow-open clean
 
 help:  ## Show available targets
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -131,6 +131,18 @@ resolve: .env  ## Score matured predictions against realized vol -> prediction_o
 
 performance: .env  ## Recompute the rolling 63-day error series from resolved outcomes -> performance_metrics
 	$(PYTHON) -m volatility_mlops.monitoring.performance
+
+alerts: .env  ## Evaluate the alert rules for one date -> alerts, e.g. make alerts DATE=2026-09-09
+	$(PYTHON) -m volatility_mlops.monitoring.alerts $(if $(DATE),--date $(DATE),)
+
+monitor: .env  ## Run the monitoring flow (drift -> resolve -> metrics -> alerts), e.g. make monitor DATE=2026-09-09
+	$(PYTHON) -m volatility_mlops.flows.monitoring $(if $(DATE),--date $(DATE),)
+
+demo-drift: .env  ## Inject a 3x vol shock into a throwaway DB copy and watch the alerts fire (KEEP=1, RETRAIN=1)
+	$(PYTHON) -m volatility_mlops.monitoring.demo $(if $(KEEP),--keep,) $(if $(RETRAIN),--retrain,)
+
+demo-drift-clean: .env  ## Tear down a kept (or crashed) drift demo: DB copy, demo model, its runs and HTML
+	$(PYTHON) -m volatility_mlops.monitoring.demo --clean
 
 
 # -----------------------------------------------------------------------------

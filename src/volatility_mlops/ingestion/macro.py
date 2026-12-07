@@ -31,9 +31,9 @@ from volatility_mlops.db.engine import get_engine
 from volatility_mlops.ingestion.base import MACRO_COLUMNS, MacroDataProvider, normalize_macro
 from volatility_mlops.ingestion.runlog import IngestResult, finish_run, start_run
 from volatility_mlops.ingestion.universe import load_universe
+from volatility_mlops.paths import CONFIG_DIR
 
-# repo_root/src/volatility_mlops/ingestion/macro.py -> parents[3] == repo root
-MACRO_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "macro.yml"
+MACRO_CONFIG_PATH = CONFIG_DIR / "macro.yml"
 
 _UPSERT_MACRO = text(
     """

@@ -28,7 +28,13 @@ def configure_mlflow() -> None:
 
 
 def git_sha() -> str:
-    """Return the short git commit SHA, or ``"unknown"`` if unavailable."""
+    """Return the short git commit SHA, or ``"unknown"`` if unavailable.
+
+    The ``GIT_SHA`` env var wins: the Docker image has no ``.git``, so it is baked in at
+    build time (``docker build --build-arg GIT_SHA=...``) for runs made in a container.
+    """
+    if os.environ.get("GIT_SHA"):
+        return os.environ["GIT_SHA"]
     try:
         return subprocess.check_output(
             ["git", "rev-parse", "--short", "HEAD"], text=True, stderr=subprocess.DEVNULL

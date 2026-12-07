@@ -25,11 +25,11 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from volatility_mlops.db.engine import get_engine
+from volatility_mlops.paths import CONFIG_DIR
 from volatility_mlops.quality import checks as C
 from volatility_mlops.quality.base import CheckResult, Severity
 
-# repo_root/src/volatility_mlops/quality/runner.py -> parents[3] == repo root
-QUALITY_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "quality.yml"
+QUALITY_CONFIG_PATH = CONFIG_DIR / "quality.yml"
 
 
 class QualityGateError(RuntimeError):
@@ -155,7 +155,8 @@ def run_quality_checks(
         engine: Application-database engine.
         start: Window start (inclusive); full history if omitted.
         end: Window end (inclusive); full history if omitted.
-        run_date: Date stamped on the persisted results; today if omitted.
+        run_date: Date stamped on the persisted results and the reference date of the
+            staleness check; today if omitted.
         raise_on_error: Raise :class:`QualityGateError` on error-severity failure.
 
     Returns:
@@ -168,7 +169,9 @@ def run_quality_checks(
     config = load_quality_config()
     df = _load_window(engine, start, end)
     expected = _active_tickers(engine)
-    results = evaluate(df, expected, config, today=date.today())
+    # Staleness is judged as of the run date (today for a live run), so a replayed date is
+    # not stale merely because the replay happens later.
+    results = evaluate(df, expected, config, today=run_date)
     persist(engine, results, run_date)
     if raise_on_error:
         raise_if_failed(results)

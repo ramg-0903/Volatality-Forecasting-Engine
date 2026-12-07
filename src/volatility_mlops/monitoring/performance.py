@@ -38,10 +38,11 @@ from sqlalchemy.engine import Engine
 
 from volatility_mlops.db.engine import get_engine
 from volatility_mlops.metrics.metrics import compute_metrics
+from volatility_mlops.paths import CONFIG_DIR
 
 log = logging.getLogger(__name__)
 
-PERFORMANCE_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "performance.yml"
+PERFORMANCE_CONFIG_PATH = CONFIG_DIR / "performance.yml"
 
 METRIC_COLUMNS = ["mae", "rmse", "qlike", "mz_slope", "mz_r2"]
 

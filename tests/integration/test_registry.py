@@ -106,3 +106,32 @@ def test_registration_attaches_a_capped_reference_and_calibration():
     assert cal["train_end"] == str(dates[-1])
     # The version is stamped with its training end, which gates live predictions.
     assert get_production_info(TEST_MODEL)["tags"]["train_end"] == str(dates[-1])
+
+
+def test_registration_records_the_validation_baseline():
+    """Fold metrics given at registration become run metrics and the validation_mae tag."""
+    from volatility_mlops.metrics.metrics import Metrics
+    from volatility_mlops.models.registry import model_validation_mae
+
+    cols = ["f1"]
+    rng = np.random.default_rng(2)
+    x = pd.DataFrame({"f1": rng.normal(0, 1, 100)})
+    pipeline = build_pipeline({"max_iter": 10}).fit(x, rng.normal(-1.6, 0.1, 100))
+    folds = [Metrics(0.06, 0.08, 0.4, 0.9, 0.3, 50), Metrics(0.08, 0.1, 0.5, 1.1, 0.2, 50)]
+
+    register_pipeline(pipeline, cols, x.head(5), TEST_MODEL, {"test": 1}, validation_metrics=folds)
+    info = get_production_info(TEST_MODEL)
+    assert model_validation_mae(info) == pytest.approx(0.07)
+    run = MlflowClient().get_run(info["run_id"])
+    assert run.data.metrics["validation_mae"] == pytest.approx(0.07)
+    assert run.data.metrics["validation_mz_slope"] == pytest.approx(1.0)
+    assert run.data.params["validation_folds"] == "2"
+
+
+def test_registration_without_folds_has_no_baseline():
+    from volatility_mlops.models.registry import model_validation_mae
+
+    x = pd.DataFrame({"f1": np.arange(50.0)})
+    pipeline = build_pipeline({"max_iter": 10}).fit(x, np.linspace(-2, -1, 50))
+    register_pipeline(pipeline, ["f1"], x.head(5), TEST_MODEL, {"test": 1})
+    assert model_validation_mae(get_production_info(TEST_MODEL)) is None

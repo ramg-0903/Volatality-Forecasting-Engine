@@ -12,8 +12,6 @@ Run as a module::
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import matplotlib
 
 matplotlib.use("Agg")  # headless: no display needed for artifact plots
@@ -33,12 +31,13 @@ from volatility_mlops.models.evaluate import (  # noqa: E402
 from volatility_mlops.models.garch import GARCH_MODELS  # noqa: E402
 from volatility_mlops.models.pipeline import make_challenger  # noqa: E402
 from volatility_mlops.models.tracking import configure_mlflow, git_sha  # noqa: E402
+from volatility_mlops.paths import ASSETS_DIR
 from volatility_mlops.validation.splitter import (  # noqa: E402
     load_validation_config,
     walk_forward_folds,
 )
 
-OUTPUT_PATH = Path(__file__).resolve().parents[3] / "assets" / "model_comparison.md"
+OUTPUT_PATH = ASSETS_DIR / "model_comparison.md"
 
 # Small, deliberately coarse grid searched over walk-forward folds by mean QLIKE.
 PARAM_GRID: list[dict[str, object]] = [

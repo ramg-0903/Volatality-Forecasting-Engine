@@ -1,9 +1,10 @@
 name: docker
 
-# Build the application image and smoke-test it. The container serves the Flask API
-# with no database or MLflow registry reachable, so /health reports a *degraded*
-# service (HTTP 503, model not loaded) -- the smoke test asserts the endpoint responds
-# with well-formed JSON, i.e. the service boots and serves. Pushing the image to a
+# Build the application image and smoke-test it. First, every config file, the
+# migrations and the golden batch must load from the INSTALLED package (a path that only
+# works in a source checkout fails here). Then the container serves the Flask API with no
+# database or MLflow registry reachable, so /health reports a *degraded* service (HTTP
+# 503, model not loaded) -- that step asserts the service boots and serves JSON. Pushing the image to a
 # registry and wiring it into docker-compose are deferred to the deploy day (Day 26).
 on:
   push:
@@ -20,7 +21,42 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build image
-        run: docker build -t vfro-app:ci .
+        run: docker build --build-arg GIT_SHA="${GITHUB_SHA::7}" -t vfro-app:ci .
+
+      - name: Runtime files load inside the image
+        run: |
+          # The container has no database or registry here, so /health alone cannot
+          # tell "boots fine, no model" from "cannot read its own config" (both 503).
+          # Load every config file, the migrations, and the golden batch from the
+          # INSTALLED package, so a path that only resolves in a source checkout fails.
+          docker run --rm vfro-app:ci python -c "
+          from volatility_mlops.paths import APP_ROOT, CONFIG_DIR
+          from volatility_mlops.ingestion.universe import load_universe
+          from volatility_mlops.ingestion.macro import load_macro_series
+          from volatility_mlops.quality.runner import load_quality_config
+          from volatility_mlops.features.contract import load_feature_contract
+          from volatility_mlops.models.registry import load_model_config
+          from volatility_mlops.models.promotion import load_promotion_config
+          from volatility_mlops.api.portfolio import load_serving_config
+          from volatility_mlops.monitoring.psi import load_drift_config
+          from volatility_mlops.monitoring.performance import load_performance_config
+          from volatility_mlops.monitoring.alerts import load_alert_config
+          from volatility_mlops.flows.daily import load_flows_config
+          from volatility_mlops.flows.weekly import load_golden_batch
+          from volatility_mlops.validation.splitter import load_validation_config
+          from volatility_mlops.db.migrate import discover_migrations
+          from volatility_mlops.trading_calendar import is_trading_day
+          import datetime
+          for load in (load_universe, load_macro_series, load_quality_config,
+                       load_feature_contract, load_model_config, load_promotion_config,
+                       load_serving_config, load_drift_config, load_performance_config,
+                       load_alert_config, load_flows_config, load_golden_batch,
+                       load_validation_config):
+              load()
+          assert discover_migrations(), 'no migrations found'
+          assert is_trading_day(datetime.date(2026, 12, 1))
+          print('runtime files ok under', APP_ROOT)
+          "
 
       - name: Smoke test /health
         run: |

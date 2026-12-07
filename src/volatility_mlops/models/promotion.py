@@ -24,9 +24,9 @@ from sqlalchemy.engine import Engine
 
 from volatility_mlops.metrics.metrics import Metrics
 from volatility_mlops.models.tracking import configure_mlflow
+from volatility_mlops.paths import CONFIG_DIR
 
-# repo_root/src/volatility_mlops/models/promotion.py -> parents[3] == repo root
-PROMOTION_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "promotion.yml"
+PROMOTION_CONFIG_PATH = CONFIG_DIR / "promotion.yml"
 
 
 @dataclass(frozen=True)

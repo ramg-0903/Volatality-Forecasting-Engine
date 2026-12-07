@@ -15,13 +15,19 @@
 # (Day 26); it is intentionally not added here to avoid a new dependency.
 FROM python:3.12-slim AS runtime
 
+# Provenance for MLflow runs made inside the container (no .git in the image); see
+# models/tracking.git_sha. CI passes the commit; a local build without it says "unknown".
+ARG GIT_SHA=unknown
+
 # - PYTHONDONTWRITEBYTECODE/PYTHONUNBUFFERED: cleaner logs, no stray .pyc
 # - PIP_NO_CACHE_DIR: smaller image
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    API_PORT=8000
+    API_PORT=8000 \
+    VFRO_APP_ROOT=/app \
+    GIT_SHA=${GIT_SHA}
 
 WORKDIR /app
 
@@ -37,8 +43,17 @@ COPY pyproject.toml README.md ./
 COPY src/ ./src/
 RUN pip install --no-deps .
 
-# Run as an unprivileged user.
-RUN useradd --create-home --uid 10001 appuser
+# Runtime files the installed package reads. The package lives in site-packages, so it
+# cannot find these next to its own source; VFRO_APP_ROOT (above) points it at /app
+# (see src/volatility_mlops/paths.py). config/ also holds the retrain's golden batch;
+# db/migrations is what `python -m volatility_mlops.db.migrate` applies.
+COPY config/ ./config/
+COPY db/migrations/ ./db/migrations/
+
+# Run as an unprivileged user. config/ and db/ stay root-owned (read-only to the app);
+# artifacts/ (drift HTML reports) is the one directory the app writes.
+RUN useradd --create-home --uid 10001 appuser \
+    && mkdir -p /app/artifacts && chown appuser /app/artifacts
 USER appuser
 
 EXPOSE 8000
